@@ -10,6 +10,13 @@ dashboard/dashboard-perso.yaml
 *.local.yaml
 secrets.yaml
 
+# --- Relevés réels : banc d'essai personnel, jamais publié ---
+# Ils contiennent la consommation de la maison et les réglages de
+# l'installation. Seule la notice est versionnée ; les tests qui les rejouent
+# sont ignorés quand ils sont absents (CI, autres utilisateurs).
+tests/releves/*
+!tests/releves/README.md
+
 # --- Python (intégration HACS) ---
 __pycache__/
 *.py[cod]
