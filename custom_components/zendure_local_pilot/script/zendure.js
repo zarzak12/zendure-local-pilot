@@ -45,7 +45,7 @@
 // Version du script, publiée dans le KVS (zendure_version) à chaque
 // démarrage : l'intégration Home Assistant la compare à celle qu'elle
 // embarque pour proposer, ou faire, la mise à jour. Même numéro que la release.
-let SCRIPT_VERSION = "1.3.1";
+let SCRIPT_VERSION = "1.4.1";
 let DEFAULTS = { zendure_ip: "", zendure_sn: "", zendure_em: 0, zendure_tick: 250, zendure_period: 1000,
     zendure_gain: 0.9, zendure_dead: 30, zendure_hyst: 25, zendure_wake: 80, zendure_flip: 8,
     zendure_flipw: 100, zendure_smooth: 0 };
@@ -66,6 +66,41 @@ let flipSince = null;   // début de la demande soutenue dans le sens opposé au
 // vérifier qu'il est contemporain de la mesure de la pince — la consigne
 // acNow + (g - buf) * gain n'a de sens que si acNow et g décrivent le même instant.
 let Z = null, ticks = 0, idleTicks = 0;
+
+// ---- Consigne en vigueur et rythme des requêtes ----
+// Mesuré en réel : dans le rapport de la Zendure, la consigne (outputLimit /
+// inputLimit) suit une écriture aussitôt, mais la puissance réellement
+// fournie (outputHomePower) traîne de plusieurs secondes. Partir de cette
+// dernière faisait compter deux fois la même correction (1 069 W écrits pour
+// 157 W de besoin). La régulation part donc de la consigne en vigueur :
+// celle qu'on vient d'envoyer, ou celle du rapport s'il est postérieur.
+// La puissance réelle ne sert plus qu'à repérer une batterie qui ne suit pas.
+//
+// Mesuré aussi : la Zendure sature au-delà d'environ 2 requêtes par seconde
+// et ne répond alors plus pendant 7 à 15 s. On ne la lit donc qu'une fois par
+// période, jamais juste après une écriture, et jamais pour une décision.
+let lastCmd = null, lastAc = null, writeTick = -100000, settleMs = 0;
+// Temps laissé à la batterie pour atteindre une consigne avant de juger de son
+// effet. Mesuré : la Zendure applique une écriture 1,5 à 2 s plus tard, puis
+// monte de quelques centaines de W par seconde, et la pince publie 1 mesure/s
+// (moyenne de la seconde écoulée). Une correction n'est donc visible sur la
+// pince que 2,5 à 3 s après son envoi : corriger plus tôt la compterait deux
+// fois, et la consigne oscillerait (constaté avec 1,2 s). La réaction au
+// premier saut n'en dépend pas : elle part dès la mesure suivante.
+let SETTLE_BASE_MS = 3500, SETTLE_MS_PAR_W = 2;
+let NO_READ_MS = 800;    // pas de lecture si une écriture vient de partir
+let STALE_MS = 10000;    // au-delà, l'instantané est trop vieux pour décider
+// Au-delà de cet écart, la correction est complète : le gain n'amortit que les
+// petites variations, sinon un appareil de 1000 W demanderait deux corrections.
+let GROS_ECART_W = 300;
+// Puissance réellement fournie par une batterie bridée (SOC, température, BMS),
+// signée ; 0 = pas de bride constatée. La consigne est tenue juste au-delà.
+let bride = 0, BRIDE_MARGE_W = 100;
+// Délai au-delà duquel le rapport de la Zendure reflète la dernière écriture
+// (consigne et puissance réelle traînent de 2 à 4 s, mesuré).
+let RAPPORT_FIABLE_MS = 6000;
+// Écart maximal de puissance réelle entre deux rapports pour la dire stable.
+let PALIER_W = 30;
 
 // ---- Recherche automatique de la batterie sur le réseau ----
 // zFail compte les lectures ratées d'affilée ; au-delà de SCAN_AFTER on part
@@ -357,9 +392,37 @@ function setStandby(v, force) {
     print(v ? "Zendure: veille profonde" : "Zendure: active");
 }
 
+// ---- Une seule requête à la fois vers la Zendure ----
+// Son serveur HTTP ne traite qu'une connexion à la fois : une lecture et une
+// écriture envoyées ensemble font attendre l'une derrière l'autre, jusqu'à 7 à
+// 15 s (mesuré en réel), pendant lesquelles la régulation est aveugle. Une
+// écriture demandée pendant une lecture est donc mise en attente — seule la
+// plus récente compte — et partira dès la fin de la lecture.
+let pendingWrite = null;
+
 function writeProps(sn, props, mode) {
+    if (zBusy || wBusy) { pendingWrite = { sn: sn, props: props, mode: mode }; return; }
+    sendWrite(sn, props, mode);
+}
+
+// Envoie l'écriture en attente si la liaison est libre. Retourne true si
+// une écriture est partie.
+function flushWrite() {
+    if (pendingWrite === null || zBusy || wBusy) return false;
+    let w = pendingWrite;
+    pendingWrite = null;
+    sendWrite(w.sn, w.props, w.mode);
+    return true;
+}
+
+function sendWrite(sn, props, mode) {
     wLock();
     writeGen++;   // périme l'instantané courant et toute lecture déjà en vol
+    writeTick = ticks;
+    let avant = (lastCmd !== null) ? lastCmd : (Z !== null ? Z.cur : 0);
+    lastCmd = n0(props.outputLimit) - n0(props.inputLimit);
+    settleMs = SETTLE_BASE_MS + SETTLE_MS_PAR_W * Math.abs(lastCmd - avant);
+    if (props.acMode === 1 || props.acMode === 2) lastAc = props.acMode;
     Shelly.call("HTTP.POST", {
         url: "http://" + CFG.ip + "/properties/write",
         content_type: "application/json",
@@ -368,8 +431,14 @@ function writeProps(sn, props, mode) {
     }, function (r, e) {
         wBusy = false;
         if (e === 0) { lastMode = mode; setStandby(props.smartMode === 0, false); }
-        else print("Zendure write err", e);
-        fetchZ();   // resynchronise l'instantané sur la consigne qu'on vient d'envoyer
+        else {
+            // Consigne incertaine : on se fiera au prochain rapport.
+            lastCmd = null; lastAc = null;
+            print("Zendure write err", e);
+        }
+        // Une écriture plus récente attendait : elle passe d'abord. Pas de
+        // relecture immédiate : le poll s'en chargera, sans surcharger la Zendure.
+        flushWrite();
     });
 }
 
@@ -419,44 +488,69 @@ function tickBody() {
     regulate(g, mode);
 }
 
-// Un instantané n'est exploitable que s'il est postérieur à la dernière écriture
-// et quasi contemporain de la mesure : acNow et g doivent décrire le même
-// instant, sinon la consigne calculée est fausse et la convergence ralentit.
-function zFresh() {
-    if (Z === null || Z.gen !== writeGen) return false;
-    return (ticks - Z.tick) * CFG.tick <= 600;
-}
-
+// La décision n'attend plus de lecture : elle part de la consigne en vigueur,
+// connue sans interroger la Zendure. On ne lit qu'en l'absence d'instantané,
+// ou s'il est si vieux que la butée SOC ou le sens du relais ont pu changer.
 function regulate(g, mode) {
     if (wBusy) return;
-    if (zFresh()) { decide(g, mode, Z); return; }
-    // Instantané absent ou périmé : repli sur une lecture en ligne, on paie les
-    // ~90 ms du GET dans ce cycle plutôt que de calculer sur un état dépassé.
+    if (Z !== null && (ticks - Z.tick) * CFG.tick <= STALE_MS) { decide(g, mode, Z); return; }
     wantG = g; wantMode = mode; wantReg = true;
     fetchZ();
 }
 
+// Consigne réellement en vigueur dans la batterie. Le rapport ne l'affiche que
+// 2 à 4 s après l'écriture (mesuré) : lu plus tôt, il montre encore l'ancienne,
+// et partir de celle-ci entretenait une oscillation. On garde donc celle qu'on a
+// envoyée, et on ne croit le rapport qu'une fois ce délai largement passé :
+// il révèle alors une consigne changée par ailleurs (application, HA).
+// Un rapport sans outputLimit/inputLimit ne la donne pas du tout : on garde
+// alors celle qu'on a envoyée, à défaut la puissance réelle.
+function rapportFiable(z) {
+    return z.gen === writeGen && z.apres >= RAPPORT_FIABLE_MS;
+}
+
+function consigneEnVigueur(z) {
+    if (lastCmd !== null && (!rapportFiable(z) || !z.hasLim)) return lastCmd;
+    return z.hasLim ? z.cur : z.acNow;
+}
+
+function sensRelais(z) {
+    if (rapportFiable(z) || lastAc === null) return z.acMode;
+    return lastAc;
+}
+
 function fetchZ() {
-    if (zBusy) return;
+    // Pas de lecture pendant une écriture : la callback de l'écriture relance
+    // elle-même une lecture dès qu'elle se termine.
+    if (zBusy || wBusy) return;
     if (scanning) { wantReg = false; return; }
     if (!validIp(CFG.ip)) { wantReg = false; onZFail(); return; }
     zLock();
     let gen = writeGen;
     Shelly.call("HTTP.GET", { url: "http://" + CFG.ip + "/properties/report", timeout: 3 }, function (r, e) {
         zBusy = false;
-        if (e !== 0 || !r || r.code !== 200) { wantReg = false; onZFail(); return; }
+        if (e !== 0 || !r || r.code !== 200) { wantReg = false; flushWrite(); onZFail(); return; }
         let d, p;
         try { d = JSON.parse(r.body); p = d.properties; } catch (err) { d = null; }
-        if (!d || !p) { wantReg = false; onZFail(); print("Zendure: réponse illisible"); return; }
+        if (!d || !p) { wantReg = false; flushWrite(); onZFail(); print("Zendure: réponse illisible"); return; }
         zFail = 0;
         // Premier contact : on mémorise le SN, seule clé stable pour la retrouver
         if (CFG.sn === "" && d.sn) { CFG.sn = d.sn; Shelly.call("KVS.Set", { key: "zendure_sn", value: d.sn }); }
         // n0 : un champ absent du rapport (modèle ou firmware qui l'omet) donnerait
         // NaN, et la consigne retomberait silencieusement à 0 W à chaque cycle.
+        let prec = Z;
         Z = { sn: d.sn, cur: n0(p.outputLimit) - n0(p.inputLimit),
               acNow: n0(p.outputHomePower) - n0(p.gridInputPower), acMode: p.acMode,
-              lim: n0(p.socLimit) % 16, gen: gen, tick: ticks };
+              hasLim: p.outputLimit !== undefined || p.inputLimit !== undefined,
+              lim: n0(p.socLimit) % 16, gen: gen, tick: ticks,
+              apres: (ticks - writeTick) * CFG.tick, palier: false };
+        // Puissance réelle stable depuis le rapport précédent, sans écriture entre
+        // les deux : la batterie a fini de monter (ou de descendre).
+        Z.palier = prec !== null && prec.gen === gen && Math.abs(Z.acNow - prec.acNow) <= PALIER_W;
         readLimits(p);
+        // Une écriture demandée pendant cette lecture passe en premier ; le
+        // prochain cycle repartira d'un instantané postérieur à elle.
+        if (flushWrite()) { wantReg = false; return; }
         if (wantReg) {
             wantReg = false;
             // Une écriture partie pendant la lecture rendrait cet instantané
@@ -504,6 +598,9 @@ function poll() {
 
 function pollBody() {
     unstick();
+    // Filet : une écriture restée en attente (verrou libéré d'office, lecture
+    // perdue…) part au plus tard au poll suivant.
+    flushWrite();
     failsafe();
     if (scanning) { scanNext(); return; }
     let mode = val(VC[0].key, "arret");
@@ -513,6 +610,9 @@ function pollBody() {
         idlePoll++;
         if (idlePoll * CFG.period < 30000) return;
     }
+    // Une écriture vient de partir : la Zendure est occupée, on la laisse.
+    // La lecture aura lieu au poll suivant.
+    if ((ticks - writeTick) * CFG.tick < NO_READ_MS) return;
     idlePoll = 0;
     fetchZ();
 }
@@ -524,7 +624,7 @@ function onZFail() {
     zFail++;
     if (zFail < SCAN_AFTER) return;
     if (!validIp(CFG.ip)) { startScan(); return; }
-    if (zBusy || scanning) return;
+    if (zBusy || wBusy || scanning) return;
     // Avant de balayer le réseau, on redonne sa chance à l'adresse connue avec
     // un délai généreux. La Zendure peut être simplement lente (son serveur
     // HTTP sature si on l'interroge trop souvent) plutôt qu'avoir déménagé :
@@ -536,6 +636,7 @@ function onZFail() {
         if (e === 0 && r && r.code === 200) {
             zFail = 0;
             print("Zendure: lente mais toujours sur", CFG.ip, "- pas de recherche");
+            flushWrite();
             return;
         }
         startScan();
@@ -560,7 +661,7 @@ function startScan() {
 }
 
 function scanNext() {
-    if (zBusy) return;
+    if (zBusy || wBusy) return;
     // Anneaux concentriques autour de scanBase : n, n+1, n-1, n+2, n-2 ...
     // Le plus souvent, la batterie a juste eu un trou Wi-Fi et revient sur la
     // même adresse alors que le balayage l'a déjà dépassée. Sans nouvel essai,
@@ -608,7 +709,11 @@ function decide(g, mode, z) {
     lastOk = uptime();
     let regulated = (mode === "autoconso" || mode === "charge_seule" || mode === "decharge_seule");
     if (!regulated || CFG.smooth <= 0) tSmooth = null;
-    let cur = z.cur;
+    // Temps de stabilisation : tant que la batterie rejoint la consigne qu'on
+    // vient d'envoyer, la mesure de la pince est transitoire. Corriger dessus
+    // compterait deux fois la même correction.
+    if (regulated && (ticks - writeTick) * CFG.tick < settleMs) { lastMode = mode; return; }
+    let cur = consigneEnVigueur(z);
     // Curseur momentanément illisible : repli sur la valeur prudente, jamais
     // sur le maximum de la plage.
     let dMax = val(VC[1].key, PLAFOND_DEFAUT), cMax = val(VC[2].key, PLAFOND_DEFAUT);
@@ -617,13 +722,34 @@ function decide(g, mode, z) {
     if (mode === "arret") t = 0;
     else if (mode === "manuel") t = val(VC[3].key, 0);
     else {
-        let acNow = z.acNow;
+        // Base : la consigne en vigueur, et non la puissance réelle du rapport,
+        // qui traîne de plusieurs secondes derrière une écriture. Exception : un
+        // rapport lu longtemps après la dernière écriture, où la batterie fournit
+        // nettement moins que sa consigne et ne monte plus, montre qu'elle est
+        // bridée (SOC, température, BMS). On part alors de ce qu'elle fournit
+        // vraiment, et on retient cette bride : sinon la consigne grimperait
+        // jusqu'au plafond et mettrait de longues secondes à redescendre quand la
+        // maison consomme moins. Une batterie encore en train de monter vers un
+        // grand saut n'est pas bridée : la juger trop tôt la freinerait.
+        let base = cur;
+        if (rapportFiable(z) && z.palier) {
+            let ecart = Math.abs(z.acNow - cur);
+            if (ecart > Math.max(100, Math.abs(cur) * 0.2)) {
+                base = z.acNow;
+                bride = (z.acNow * cur > 0 && Math.abs(z.acNow) < Math.abs(cur)) ? z.acNow : 0;
+            } else if (ecart < BRIDE_MARGE_W / 2) bride = 0;   // elle suit de nouveau
+        }
         // Le buffer appliqué dépend du sens du besoin brut : on veut pouvoir
         // viser un léger soutirage en décharge et une légère injection en charge.
-        let buf = (acNow + g >= 0) ? val(VC[4].key, 20) : val(VC[7].key, 20);
-        t = acNow + (g - buf) * CFG.gain;
+        let buf = (base + g >= 0) ? val(VC[4].key, 20) : val(VC[7].key, 20);
+        t = base + (g - buf) * (Math.abs(g - buf) > GROS_ECART_W ? 1 : CFG.gain);
         if (mode === "charge_seule") t = Math.min(t, 0);
         if (mode === "decharge_seule") t = Math.max(t, 0);
+        // Batterie bridée : consigne tenue juste au-delà de ce qu'elle fournit. La
+        // marge laisse voir la bride se lever (elle suit alors la consigne).
+        if (t * bride < 0) bride = 0;                      // changement de sens
+        if (bride > 0) t = Math.min(t, bride + BRIDE_MARGE_W);
+        if (bride < 0) t = Math.max(t, bride - BRIDE_MARGE_W);
         // Lissage optionnel (CFG.smooth, 0 = désactivé). La boucle a 1 à 2 s de
         // retard : un appareil qui consomme par à-coups de quelques secondes
         // (induction, thermostat de four) est poursuivi à contretemps, et la
@@ -657,7 +783,8 @@ function decide(g, mode, z) {
     // réveiller. Une consommation qui fluctue repasse par 0 ou dans le sens du
     // relais, ce qui remet l'attente à zéro.
     if (regulated && CFG.flip > 0) {
-        let relay = z.acMode === 2 ? 1 : (z.acMode === 1 ? -1 : (cur > 0 ? 1 : (cur < 0 ? -1 : 0)));
+        let ac = sensRelais(z);
+        let relay = ac === 2 ? 1 : (ac === 1 ? -1 : (cur > 0 ? 1 : (cur < 0 ? -1 : 0)));
         let newDir = t > 0 ? 1 : (t < 0 ? -1 : 0);
         if (relay !== 0 && newDir === -relay) {
             if (flipSince === null) {
@@ -670,8 +797,8 @@ function decide(g, mode, z) {
         } else flipSince = null;                   // demande retombée ou revenue dans le sens du relais
     } else flipSince = null;
 
-    if (DEBUG) print("mode", mode, "| réseau", g, "W | consigne", t, "W | actuelle", cur,
-        "W | relais", z.acMode, "| veille", standby, "| bascule", flipSince === null ? "-" : "en attente");
+    if (DEBUG) print("mode", mode, "| réseau", g, "W | consigne", t, "W | en vigueur", cur,
+        "W | relais", sensRelais(z), "| veille", standby, "| bascule", flipSince === null ? "-" : "en attente");
 
     // ---- Veille profonde (modes régulés uniquement) ----
     if (regulated) {
@@ -691,7 +818,9 @@ function decide(g, mode, z) {
     } else zeroSince = null;
 
     if (mode !== "arret" && Math.abs(t - cur) <= CFG.hyst) { lastMode = mode; return; }
-    write(z.sn, t, mode, z.acMode);
+    // En Arrêt, une seule écriture à 0 W suffit : inutile de la répéter.
+    if (mode === "arret" && t === cur && lastMode === "arret") return;
+    write(z.sn, t, mode, sensRelais(z));
 }
 
 setup(0);

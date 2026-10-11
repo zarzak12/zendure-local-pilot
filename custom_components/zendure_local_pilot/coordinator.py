@@ -158,7 +158,10 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
 
     @property
     def script_a_jour(self) -> bool:
-        return bool(self.version_embarquee) and self.version_shelly == self.version_embarquee
+        """À jour, ou plus récent que le script embarqué (déployé à la main, par
+        exemple pour l'essayer avant sa release) : on ne le rétrograde jamais."""
+        return (bool(self.version_embarquee)
+                and not version_plus_recente(self.version_embarquee, self.version_shelly))
 
     async def async_deployer_script(self) -> None:
         """Pousse le script embarqué sur le Shelly, vérifié par relecture.
@@ -387,6 +390,20 @@ def version_du_script(code: str) -> str | None:
     """Lit « let SCRIPT_VERSION = "x.y.z"; » dans le code du script."""
     m = re.search(r'let\s+SCRIPT_VERSION\s*=\s*"([^"]+)"', code)
     return m.group(1) if m else None
+
+
+def version_plus_recente(a: str | None, b: str | None) -> bool:
+    """a est-elle plus récente que b ? Une version absente (script antérieur à
+    1.2.0) est la plus ancienne ; une version illisible ne se compare pas, elle
+    est seulement différente."""
+    if not a:
+        return False
+    if not b:
+        return True
+    try:
+        return tuple(int(x) for x in a.split(".")) > tuple(int(x) for x in b.split("."))
+    except ValueError:
+        return a != b
 
 
 # Dernières valeurs de la version YAML, par grandeur de la mémoire.

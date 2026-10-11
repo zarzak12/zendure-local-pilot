@@ -65,7 +65,8 @@ le Shelly :
 - **automatiquement** (par défaut) : dès que l'intégration constate que le
   Shelly a une version plus ancienne. Une seule tentative par version : en
   cas d'échec, une alerte apparaît dans **Paramètres → Système →
-  Réparations**, sans nouvelle tentative en boucle ;
+  Réparations**, sans nouvelle tentative en boucle. Un script plus récent
+  que celui de l'intégration n'est jamais rétrogradé ;
 - **ou d'un clic** : l'entité `update.zendure_solarflow4000mix_script_shelly`
   apparaît dans **Paramètres → Mises à jour** avec un bouton *Installer*.
 

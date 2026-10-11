@@ -892,6 +892,27 @@ def test_mise_a_jour_automatique_une_fois_par_version():
     assert len(taches) == 1
 
 
+def test_un_script_plus_recent_n_est_jamais_retrograde():
+    """Un script déployé à la main avant sa release ne doit pas être remplacé
+    par l'ancien que l'intégration embarque."""
+    plus_recente = coordinator.version_plus_recente
+    assert plus_recente("1.4.0", "1.3.1")
+    assert plus_recente("1.10.0", "1.9.2")
+    assert not plus_recente("1.3.1", "1.4.0")
+    assert not plus_recente("1.3.1", "1.3.1")
+    assert plus_recente("1.3.1", None)          # script antérieur à 1.2.0
+    assert not plus_recente(None, "1.3.1")
+
+    a_jour = coordinator.CoordinateurZendure.script_a_jour.fget
+    def coord(shelly, embarquee="1.3.1"):
+        return types.SimpleNamespace(version_embarquee=embarquee, version_shelly=shelly)
+    assert a_jour(coord("1.3.1"))
+    assert a_jour(coord("1.4.0"))               # plus récent : laissé en place
+    assert not a_jour(coord("1.2.0"))
+    assert not a_jour(coord(None))
+    assert not a_jour(coord("1.4.0", embarquee=None))
+
+
 def test_repli_a_zero_si_le_script_s_arrete():
     """Équivalent de l'automatisation YAML : script arrêté 30 s -> 0 W."""
     import asyncio

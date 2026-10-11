@@ -177,8 +177,9 @@ quotidien.
 ```
 
 **Point clé : Home Assistant n'est PAS dans la boucle de régulation.**
-Le Shelly lit sa propre pince de courant et pilote la Zendure toutes les 2 secondes,
-même si HA est éteint, en cours de mise à jour ou planté. HA sert uniquement à :
+Le Shelly lit sa propre pince de courant et corrige la Zendure dès qu'une nouvelle mesure
+arrive (une par seconde), même si HA est éteint, en cours de mise à jour ou planté. HA sert
+uniquement à :
 
 - choisir le mode et les consignes,
 - afficher l'état, l'énergie, les rendements,
@@ -186,15 +187,23 @@ même si HA est éteint, en cours de mise à jour ou planté. HA sert uniquement
 
 ### Algorithme de régulation
 
-À chaque cycle (2 s par défaut) :
+À chaque nouvelle mesure de la pince (une par seconde) :
 
 ```
-puissance_ac_actuelle = outputHomePower - gridInputPower
-buffer   = buffer_décharge si (puissance_ac_actuelle + puissance_réseau) ≥ 0
+base     = consigne en vigueur (la dernière envoyée à la Zendure)
+buffer   = buffer_décharge si (base + puissance_réseau) ≥ 0
            buffer_charge   sinon
-consigne = puissance_ac_actuelle + (puissance_réseau - buffer) × gain
+écart    = puissance_réseau - buffer
+consigne = base + écart × gain        (× 1 si |écart| > 300 W)
 ```
 
+- `base` : la consigne que le script vient d'envoyer, et non la puissance lue dans le
+  rapport de la Zendure. Ce rapport traîne de 2 à 4 s derrière une écriture (mesuré) :
+  partir de lui faisait osciller la consigne. Il n'est cru qu'à partir de 6 s après la
+  dernière écriture, pour repérer une consigne changée par ailleurs, ou une batterie
+  **bridée** (SOC, température, BMS) qui fournit durablement moins que demandé. Dans ce
+  dernier cas, la consigne est tenue juste au-dessus de ce qu'elle fournit, pour qu'elle
+  ne grimpe pas jusqu'au plafond.
 - `puissance_réseau` : mesure du Shelly (canal `em1` configurable), **+ = soutirage**, **− = injection**
 - `buffer` : point de fonctionnement visé sur la pince, de **−200 à +200 W**.
   Positif = soutirage résiduel volontaire (marge anti-injection) ; `0` = injection
@@ -203,14 +212,36 @@ consigne = puissance_ac_actuelle + (puissance_réseau - buffer) × gain
   Deux valeurs distinctes existent : l'une appliquée quand la batterie **décharge**,
   l'autre quand elle **charge**. Tu peux ainsi viser +20 W en décharge (aucune
   injection) et −10 W en charge (récupérer tout le surplus).
-- `gain` : amortissement (0,75 = 75 % de la correction par cycle → pas d'oscillation)
+- `gain` : amortissement des **petites** variations (0,8 = 80 % de l'écart corrigé).
+  Au-delà de 300 W d'écart, la correction est complète : un appareil de 1000 W est
+  compensé en une seule écriture.
 
 La consigne est ensuite :
 1. bridée selon le mode (charge seule → ≤ 0, décharge seule → ≥ 0),
 2. forcée à 0 si le SOC est en butée (`socLimit`),
 3. bornée par *décharge max* / *charge max*,
 4. forcée à 0 si `|consigne| < zone morte`,
-5. **écrite seulement si** `|consigne − consigne_actuelle| > hystérésis` (limite l'usure flash).
+5. **écrite seulement si** `|consigne − consigne_actuelle| > hystérésis`. Le réseau peut
+   donc rester au repos un peu à côté de la cible, jusqu'à `hystérésis / gain` (±62 W
+   avec 50 W et 0,8) : c'est voulu, pour ne pas réécrire la Zendure à chaque petite
+   fluctuation de la maison.
+
+**Temps de stabilisation.** Après une écriture, le script attend **3,5 s + 2 ms par watt
+de changement** avant de juger de son effet : la Zendure applique une consigne 1,5 à 2 s
+après l'avoir reçue, puis monte de quelques centaines de watts par seconde, et la pince
+ne publie qu'une mesure par seconde. Corriger plus tôt compterait deux fois la même
+correction. La réaction à un nouvel appareil, elle, part dès la mesure suivante.
+
+**Temps de réaction mesuré** (4000 MIX PRO en RJ45, Shelly Pro 3EM) : la consigne part
+moins de 0,5 s après la mesure de la pince ; la batterie commence à suivre 1,5 à 2 s plus
+tard, ce délai étant celui de la Zendure elle-même. Un appareil de 1000 W est compensé
+en 4 à 5 s, montée en puissance comprise. Un appareil qui ne tourne que 2 ou 3 s est
+arrêté avant que la batterie ait réagi : aucune régulation ne peut le suivre.
+
+**Ménagement de la Zendure.** Son serveur HTTP cesse de répondre pendant 7 à 15 s au-delà
+d'environ 2 requêtes par seconde (mesuré). Le script décide donc sans relire la batterie,
+ne la lit qu'une fois par `zendure_period`, jamais juste après une écriture, et n'écrit
+qu'une fois la stabilisation passée.
 
 ### Anti-battement charge ↔ décharge
 
@@ -614,7 +645,9 @@ modification sera remplacée à la prochaine mise à jour.
 2. **Mettre à jour** → **redémarre Home Assistant**.
 3. Si la nouvelle version apporte un nouveau script, il est poussé sur le
    Shelly **automatiquement** au démarrage, vérifié par relecture, réglages
-   conservés. Sinon, rien ne se passe côté Shelly.
+   conservés. Sinon, rien ne se passe côté Shelly. Un script **plus récent**
+   que celui de l'intégration (déployé à la main pour l'essayer) n'est jamais
+   remplacé par l'ancien.
 
 En cas d'échec de la mise à jour du script, une alerte apparaît dans
 *Réparations*, et l'entité **Script de régulation** de *Paramètres → Mises à
@@ -1425,10 +1458,32 @@ deux options :
 
 ### Régler le gain
 
-- Oscillations (la consigne fait le yo-yo) → **baisse le gain** (0,5) et/ou **augmente la période**.
-- Réaction trop lente aux gros appareils → **monte le gain** (0,9) et **baisse la période** (1 s).
-- Écritures trop fréquentes (usure) → **monte l'hystérésis** (50 W).
+- Oscillations (la consigne fait le yo-yo) → **baisse le gain** (0,5).
+- Les gros appareils (plus de 300 W d'écart) sont toujours compensés en une seule
+  écriture, quel que soit le gain : il n'agit que sur les petites variations.
+- Réseau qui reste au repos trop loin de la cible → **baisse l'hystérésis** (25 W). Sous
+  20 W, le script se met à suivre le bruit de la maison et écrit beaucoup plus souvent,
+  pour un gain d'énergie négligeable (quelques dizaines de Wh par jour, simulé).
+- Écritures trop fréquentes → **monte l'hystérésis** (50 W).
+- Préférence pour un léger soutirage plutôt qu'une légère injection en décharge → mets
+  le **buffer décharge** à +20 ou +30 W.
 - Battements charge/décharge → **monte le délai de bascule** (30–60 s) et/ou le **seuil de bascule** (200–300 W).
+
+### Bancs de test du script
+
+Le script du Shelly s'exécute tel quel dans un banc de simulation (Node.js,
+`tests/simulation/`), face à une batterie dont le comportement est calé sur
+des relevés réels :
+
+```
+python tests/test_regulation.py          # tout : pannes, et tes relevés rejoués s'il y en a
+node tests/simulation/pannes.js          # 20 scénarios de panne
+node tests/simulation/rejouer.js         # la consommation réelle de tes relevés, rejouée
+```
+
+Tu peux enregistrer tes propres relevés (en lecture seule) et les faire
+rejouer : ils restent sur ta machine, git les ignore. Voir
+[tests/releves/README.md](tests/releves/README.md).
 
 ### Debug du script
 
