@@ -1073,7 +1073,7 @@ views:
             content: >-
               <ha-alert alert-type="info">Aide</ha-alert>Puissance entrant dans le
               pack (DC) rapportée à la puissance prise au réseau (AC). Mesurable
-              uniquement en charge réseau sans PV, au-dessus de 50 W : hors de ces
+              uniquement en charge réseau sans PV, au-dessus de 300 W : hors de ces
               conditions la **dernière mesure connue** reste affichée.
             visibility: *vis_help
           - type: custom:apexcharts-card
@@ -1131,7 +1131,7 @@ views:
             content: >-
               <ha-alert alert-type="info">Aide</ha-alert>Puissance fournie à la
               maison (AC) rapportée à la puissance sortant du pack (DC). Mesurable
-              uniquement sans PV, au-dessus de 50 W : hors de ces conditions la
+              uniquement sans PV, au-dessus de 300 W : hors de ces conditions la
               **dernière mesure connue** reste affichée.
             visibility: *vis_help
           - type: custom:apexcharts-card
