@@ -538,6 +538,19 @@ def _capteurs_pack(n: int) -> tuple[DescriptionCapteur, ...]:
             valeur=lambda d: (_i(pack(d), "maxVol") - _i(pack(d), "minVol")) * 10,
             present=present,
         ),
+        # minVol / maxVol : tensions extrêmes des cellules, en centièmes de volt.
+        DescriptionCapteur(
+            key=f"pack_{n}_tension_cellule_min", name=f"pack {n} tension cellule min",
+            native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+            device_class=SensorDeviceClass.VOLTAGE, state_class=MESURE,
+            valeur=lambda d: round(_i(pack(d), "minVol") / 100, 2), present=present,
+        ),
+        DescriptionCapteur(
+            key=f"pack_{n}_tension_cellule_max", name=f"pack {n} tension cellule max",
+            native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+            device_class=SensorDeviceClass.VOLTAGE, state_class=MESURE,
+            valeur=lambda d: round(_i(pack(d), "maxVol") / 100, 2), present=present,
+        ),
         DescriptionCapteur(
             key=f"pack_{n}_puissance_dc", name=f"pack {n} puissance DC", **_W,
             valeur=lambda d: round(tension(d) * courant(d), 1), present=present,
