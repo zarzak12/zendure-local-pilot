@@ -26,7 +26,11 @@ param(
   [Parameter(Mandatory = $true)][string]$Zendure,
   [int]   $Duree   = 600,
   [int]   $Canal   = -1,
-  [string]$Dossier = ""
+  [string]$Dossier = "",
+  [string]$Nom     = "",
+  # Pas de lecture de la batterie (s). A espacer si un autre pilote (HEMS)
+  # interroge deja la Zendure : elle sature au-dela d'environ 2 requetes/s.
+  [double]$PasBatterie = 1.5
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,14 +54,14 @@ if ($Canal -lt 0) { $Canal = [int]$kvs["zendure_em"] }
 $version = if ($kvs["zendure_version"]) { $kvs["zendure_version"] } else { "inconnue" }
 
 $debut = Get-Date
-$nom = "{0:yyyy-MM-dd_HH}h{0:mm}_script-{1}" -f $debut, $version
-$meta = [ordered]@{ debut = $debut.ToString("yyyy-MM-dd HH:mm:ss"); script = $version; canal = $Canal;
-                    kvs = $kvs; composants = $vcs }
+$etiquette = if ($Nom -ne "") { $Nom } else { "script-$version" }
+$nom = "{0:yyyy-MM-dd_HH}h{0:mm}_{1}" -f $debut, $etiquette
+$t0 = [DateTime]::UtcNow.Ticks
+$meta = [ordered]@{ debut = $debut.ToString("yyyy-MM-dd HH:mm:ss"); debut_epoch = [DateTimeOffset]::new($t0, [TimeSpan]::Zero).ToUnixTimeMilliseconds() / 1000;
+                    script = $version; canal = $Canal; pas_batterie = $PasBatterie; kvs = $kvs; composants = $vcs }
 [IO.File]::WriteAllText((Join-Path $Dossier "${nom}_reglages.json"),
                         ($meta | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
-Write-Host "releve $nom : $Duree s, script $version, pince em1:$Canal"
-
-$t0 = [DateTime]::UtcNow.Ticks
+Write-Host "releve $nom : $Duree s, script $version, pince em1:$Canal, batterie toutes les $PasBatterie s"
 
 $pince = Start-Job -ArgumentList $t0, $Duree, (Join-Path $Dossier "${nom}_pince.csv"), $Shelly, $Canal -ScriptBlock {
   param($t0, $duree, $fichier, $ip, $canal)
@@ -78,8 +82,8 @@ $pince = Start-Job -ArgumentList $t0, $Duree, (Join-Path $Dossier "${nom}_pince.
   } finally { $w.Close() }
 }
 
-$batterie = Start-Job -ArgumentList $t0, $Duree, (Join-Path $Dossier "${nom}_batterie.csv"), $Zendure -ScriptBlock {
-  param($t0, $duree, $fichier, $ip)
+$batterie = Start-Job -ArgumentList $t0, $Duree, (Join-Path $Dossier "${nom}_batterie.csv"), $Zendure, $PasBatterie -ScriptBlock {
+  param($t0, $duree, $fichier, $ip, $pas)
   $inv = [Globalization.CultureInfo]::InvariantCulture
   $w = New-Object IO.StreamWriter($fichier, $false, (New-Object Text.UTF8Encoding $false))
   $w.NewLine = "`n"; $w.AutoFlush = $true
@@ -95,7 +99,7 @@ $batterie = Start-Job -ArgumentList $t0, $Duree, (Join-Path $Dossier "${nom}_bat
         $w.WriteLine(("{0},{1},{2},{3}" -f $t, ($p.outputLimit - $p.inputLimit),
                       ($p.outputHomePower - $p.gridInputPower), $ms))
       } catch { $w.WriteLine("$t,,,-1") }
-      $reste = 1500 - ([DateTime]::UtcNow - $debut).TotalMilliseconds
+      $reste = $pas * 1000 - ([DateTime]::UtcNow - $debut).TotalMilliseconds
       if ($reste -gt 0) { Start-Sleep -Milliseconds $reste }
     }
   } finally { $w.Close() }
