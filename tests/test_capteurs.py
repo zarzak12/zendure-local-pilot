@@ -180,7 +180,7 @@ const = sys.modules["zlp.const"]
 # Rapport réellement renvoyé par une SolarFlow 4000 MIX PRO
 # --------------------------------------------------------------------------
 RAPPORT_REEL = {
-    "sn": "EEE3NDP6P250210",
+    "sn": "EEE3NDXXXX00001",
     "product": "solarFlow4000MixPro",
     "properties": {
         "packInputPower": 0, "outputPackPower": 0, "outputHomePower": 0,
@@ -193,7 +193,7 @@ RAPPORT_REEL = {
         "packNum": 1, "rssi": -40, "is_error": 0, "gridState": 1,
     },
     "packData": [{
-        "sn": "BEAAVCADA240984", "packType": 70, "socLevel": 17, "state": 2,
+        "sn": "BEAAXXXXX000001", "packType": 70, "socLevel": 17, "state": 2,
         "power": 5, "maxTemp": 2940, "totalVol": 2624, "batcur": 65534,
         "maxVol": 328, "minVol": 328, "softVersion": 4144,
     }],
@@ -940,7 +940,7 @@ def test_repli_a_zero_si_le_script_s_arrete():
     assert coord.zendure.ecritures == []
     asyncio.run(repli(coord, releve(False), 31))
     assert coord.zendure.ecritures == [
-        ("EEE3NDP6P250210", {"smartMode": 1, "outputLimit": 0, "inputLimit": 0})]
+        ("EEE3NDXXXX00001", {"smartMode": 1, "outputLimit": 0, "inputLimit": 0})]
     asyncio.run(repli(coord, releve(False), 60))   # une seule fois par arrêt
     assert len(coord.zendure.ecritures) == 1
     # Le script repart puis s'arrête de nouveau : nouveau repli
@@ -1111,12 +1111,12 @@ def test_identite_retenue_contre_l_appareil_fantome():
     Home Assistant crée un appareil « Zendure SolarFlow » vide."""
     retenir = coordinator.identite_a_retenir
     d = _donnees(RAPPORT_REEL)
-    assert retenir({}, d) == {"sn": "EEE3NDP6P250210", "produit": "solarFlow4000MixPro"}
-    assert retenir({"sn": "EEE3NDP6P250210", "produit": "solarFlow4000MixPro"}, d) is None
+    assert retenir({}, d) == {"sn": "EEE3NDXXXX00001", "produit": "solarFlow4000MixPro"}
+    assert retenir({"sn": "EEE3NDXXXX00001", "produit": "solarFlow4000MixPro"}, d) is None
     assert retenir({"sn": "A", "produit": "p"}, coordinator.Donnees()) is None
     muette = types.SimpleNamespace(data=coordinator.Donnees(),
-                                   identite={"sn": "EEE3NDP6P250210", "produit": "solarFlow4000MixPro"})
-    assert coordinator.CoordinateurZendure.sn.fget(muette) == "EEE3NDP6P250210"
+                                   identite={"sn": "EEE3NDXXXX00001", "produit": "solarFlow4000MixPro"})
+    assert coordinator.CoordinateurZendure.sn.fget(muette) == "EEE3NDXXXX00001"
     assert coordinator.CoordinateurZendure.produit.fget(muette) == "solarFlow4000MixPro"
 
 

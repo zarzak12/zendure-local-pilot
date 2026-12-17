@@ -33,7 +33,7 @@ _charge("const")
 calculs = _charge("calculs")
 memoire = _charge("memoire")
 
-PACK_8KWH = {"sn": "BEAAVCADA240984", "packType": 70}
+PACK_8KWH = {"sn": "BEAAXXXXX000001", "packType": 70}
 T0 = datetime(2026, 6, 21, 10, 0, tzinfo=timezone.utc)
 
 

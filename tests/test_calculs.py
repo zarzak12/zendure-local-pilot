@@ -50,7 +50,7 @@ def test_nom_modele():
 
 def test_capacite_pack():
     # Pack réel de référence : le portage ne doit RIEN changer pour lui
-    assert calculs.capacite_pack("BEAAVCADA240984", 70) == 8.00
+    assert calculs.capacite_pack("BEAAXXXXX000001", 70) == 8.00
     # Même préfixe B mais autre packType : AB1000S, pas un pack interne
     assert calculs.capacite_pack("BXXX1234567890", 300) == 0.96
     assert calculs.capacite_pack("AXX31234567890", 0) == 2.40    # AIO2400
@@ -119,7 +119,7 @@ def test_rendements_seulement_en_conditions_representatives():
 
 
 def test_capacite_totale():
-    packs = [{"sn": "BEAAVCADA240984", "packType": 70}]
+    packs = [{"sn": "BEAAXXXXX000001", "packType": 70}]
     assert calculs.capacite_totale(packs) == 8.00
     packs = [{"sn": "CXXF1", "packType": 300}, {"sn": "CXXF2", "packType": 300}]
     assert calculs.capacite_totale(packs) == 3.84
