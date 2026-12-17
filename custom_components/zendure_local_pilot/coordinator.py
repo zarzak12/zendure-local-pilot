@@ -29,6 +29,7 @@ from .const import (
     PREFIXE,
     SCRIPT_EMBARQUE,
 )
+from .diagnostic import lire_zenconfig, passeport_rempli
 from .memoire import NB_PACKS_MAX, Memoire
 from .shelly import ClientShelly, ErreurShelly
 from .zendure import ClientZendure, ErreurZendure, MethodeInconnue, masquer_secrets
@@ -38,6 +39,8 @@ _LOGGER = logging.getLogger(__name__)
 # Méthodes de la console relues périodiquement, avec leur intervalle (s).
 # Pas Device.GetStatus : il redit le rapport déjà lu. Pas HA.Mqtt.GetConfig :
 # il renvoie le mot de passe du broker en clair.
+INTERVALLE_PASSEPORT = 300
+
 CONSOLE_A_LIRE: dict[str, int] = {
     "Sys.GetStatus": INTERVALLE_CONSOLE,
     "HEMS.GetLcnStatus": INTERVALLE_CONSOLE,
@@ -49,7 +52,25 @@ CONSOLE_A_LIRE: dict[str, int] = {
     "Sys.GetMemory": INTERVALLE_CONSOLE,
     "OTA.GetStatus": INTERVALLE_CONSOLE,
     "Device.GetVer": INTERVALLE_VERSIONS,
+    # Passeport batterie : évolue lentement, mais se vide à chaque démarrage
+    # et revient plus tard : relu toutes les 5 min pour le récupérer tôt.
+    "Device.GetPack": INTERVALLE_PASSEPORT,
+    # Limites du produit (configuration de compilation) : ne changent qu'avec
+    # le firmware. Réponse de 8 Ko, réduite aux clés utiles dès réception.
+    "Sys.GetZenconfig": INTERVALLE_VERSIONS,
 }
+
+def retenir_passeports(passeports: dict[str, dict[str, Any]],
+                       reponse: dict[str, Any], maintenant: float) -> None:
+    """Garde le dernier passeport complet de chaque pack (Device.GetPack).
+
+    Le BMS vide le passeport à chaque démarrage de la batterie et ne le
+    renvoie qu'un moment après : une réponse vide n'efface rien.
+    """
+    for pack in reponse.get("packData") or []:
+        if isinstance(pack, dict) and pack.get("sn") and passeport_rempli(pack):
+            passeports[str(pack["sn"])] = {"pack": dict(pack), "lu_a": maintenant}
+
 
 # Script du Shelly arrêté depuis ce délai : batterie remise à 0 W.
 DELAI_REPLI_S = 30
@@ -70,6 +91,10 @@ class Donnees:
     console: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Instant (horodatage) de chaque réponse : l'uptime n'a de sens qu'avec lui.
     console_lue_a: dict[str, float] = field(default_factory=dict)
+    # Dernier passeport batterie complet de chaque pack, par numéro de série :
+    # {"pack": champs de Device.GetPack, "lu_a": horodatage}. Conservé d'un
+    # démarrage de la batterie à l'autre, le BMS le vidant un moment.
+    passeports: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def rpc(self, methode: str) -> dict[str, Any]:
         """Dernière réponse connue d'une méthode de la console, ou {}."""
@@ -172,6 +197,7 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         self._console_lue_a: dict[str, float] = {}
         self._console_absente: set[str] = set()
         self._console_echeances: dict[str, float] = {}
+        self._passeports: dict[str, dict[str, Any]] = {}
 
     # -- script de régulation embarqué ---------------------------------------
 
@@ -390,6 +416,7 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
             await self._lire_console(dt_util.now().timestamp())
         donnees.console = dict(self._console)
         donnees.console_lue_a = dict(self._console_lue_a)
+        donnees.passeports = dict(self._passeports)
 
         await self._repli_si_script_arrete(donnees, dt_util.now().timestamp())
 
@@ -472,9 +499,13 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
                 attente = INTERVALLE_SONDAGE * 2 if self._console else INTERVALLE_CONSOLE * 5
                 self._console_echeances[methode] = maintenant + attente
                 return
+            if methode == "Sys.GetZenconfig":
+                reponse = {"config": lire_zenconfig(reponse.get("text"))}
             self._console[methode] = masquer_secrets(reponse)
             self._console_lue_a[methode] = maintenant
             self._console_echeances[methode] = maintenant + intervalle
+            if methode == "Device.GetPack":
+                retenir_passeports(self._passeports, reponse, maintenant)
 
     async def console_appeler(self, methode: str,
                               params: dict[str, Any] | None = None) -> dict[str, Any]:

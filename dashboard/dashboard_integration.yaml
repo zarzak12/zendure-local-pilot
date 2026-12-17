@@ -1505,6 +1505,18 @@ views:
                 name: Firmware (module réseau)
               - entity: sensor.zendure_solarflow4000mix_batterie_demarrage
                 name: Dernier démarrage
+              - entity: sensor.zendure_solarflow4000mix_batterie_uptime
+                name: En marche depuis
+              - entity: sensor.zendure_solarflow4000mix_sens_autorises
+                name: Sens autorisés
+              - entity: sensor.zendure_solarflow4000mix_pack_1_passeport
+                name: Passeport batterie
+              - entity: sensor.zendure_solarflow4000mix_pack_1_cycles
+                name: Cycles (BMS)
+              - entity: sensor.zendure_solarflow4000mix_pack_1_energie_echangee
+                name: Énergie échangée (BMS)
+              - entity: sensor.zendure_solarflow4000mix_pack_1_degradation
+                name: Perte de capacité (BMS)
               - entity: sensor.zendure_solarflow4000mix_compteur_charge_reseau
                 name: Énergie chargée (compteur batterie)
               - entity: sensor.zendure_solarflow4000mix_compteur_sortie_maison

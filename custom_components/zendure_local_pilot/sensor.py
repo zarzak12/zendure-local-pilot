@@ -44,6 +44,12 @@ from .calculs import (
 )
 from .const import CONF_NB_PACKS, DEFAUT_NB_PACKS, DOMAIN
 from .coordinator import CoordinateurZendure, Donnees
+from .diagnostic import (
+    SENS_AUTORISES,
+    passeport_rempli,
+    resume_passeport,
+    verifier_passeport,
+)
 from .entity import EntiteZendure
 from .memoire import NB_PACKS_MAX, Memoire
 
@@ -301,6 +307,111 @@ def connexion_reseau(d: Donnees) -> str | None:
     if info.get("ip") and info.get("ip") != "0.0.0.0":
         return "Wi-Fi"
     return "Aucune"
+
+
+def uptime_batterie(d: Donnees) -> int | None:
+    """Temps écoulé depuis le démarrage de la batterie, en minutes, tel que
+    lu (Sys.GetStatus, toutes les minutes)."""
+    uptime = d.rpc("Sys.GetStatus").get("uptimeS")
+    if not isinstance(uptime, (int, float)) or isinstance(uptime, bool):
+        return None
+    return int(uptime // 60)
+
+
+def uptime_shelly(d: Donnees) -> int | None:
+    uptime = (d.shelly.get("sys") or {}).get("uptime")
+    if not isinstance(uptime, (int, float)) or isinstance(uptime, bool):
+        return None
+    return int(uptime // 60)
+
+
+def sens_autorises(d: Donnees) -> str | None:
+    niveau = d.proprietes.get("faultLevel")
+    if niveau is None:
+        return None
+    try:
+        n = int(niveau)
+    except (TypeError, ValueError):
+        return None
+    return SENS_AUTORISES.get(n, f"Inconnu ({n})")
+
+
+def limites_produit(d: Donnees) -> dict[str, Any]:
+    return d.rpc("Sys.GetZenconfig").get("config") or {}
+
+
+def _limite_produit(suffixe: str, nom: str, cle: str, **kwargs) -> DescriptionCapteur:
+    """Limite du produit fixée à la compilation du firmware (Sys.GetZenconfig)."""
+    return DescriptionCapteur(
+        key=suffixe, name=nom, icon="mdi:information-outline",
+        native_unit_of_measurement=UnitOfPower.WATT, device_class=SensorDeviceClass.POWER,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=lambda d: limites_produit(d)[cle],
+        present=lambda d: isinstance(limites_produit(d).get(cle), int),
+        **kwargs,
+    )
+
+
+# ---- Passeport batterie (Device.GetPack), valeurs du BMS vérifiées ----
+
+def passeport_pack(d: Donnees, i: int) -> dict[str, Any] | None:
+    """Dernier passeport complet du i-ème pack du rapport, s'il y en a un."""
+    if len(d.packs) <= i or not d.packs[i].get("sn"):
+        return None
+    return d.passeports.get(str(d.packs[i]["sn"]))
+
+
+def anomalies_passeport(d: Donnees, i: int) -> list[str] | None:
+    passeport = passeport_pack(d, i)
+    if passeport is None:
+        return None
+    pk = d.packs[i]
+    return verifier_passeport(passeport["pack"], capacite_pack(pk.get("sn"), pk.get("packType")))
+
+
+def passeport_fiable(d: Donnees, i: int) -> dict[str, Any] | None:
+    """Valeurs du passeport, seulement s'il a passé toutes les vérifications."""
+    if anomalies_passeport(d, i) != []:
+        return None
+    return resume_passeport(passeport_pack(d, i)["pack"])
+
+
+def etat_passeport(d: Donnees, i: int) -> str | None:
+    anomalies = anomalies_passeport(d, i)
+    if anomalies is not None:
+        return "Incohérent" if anomalies else "Vérifié"
+    if "Device.GetPack" in d.console and len(d.packs) > i:
+        return "En attente du BMS"
+    return None
+
+
+def attributs_passeport(d: Donnees, i: int) -> dict[str, Any]:
+    passeport = passeport_pack(d, i)
+    if passeport is None:
+        return {}
+    sn = passeport["pack"].get("sn")
+    actuel = next((p for p in d.rpc("Device.GetPack").get("packData") or []
+                   if isinstance(p, dict) and p.get("sn") == sn), None)
+    return {
+        **resume_passeport(passeport["pack"]),
+        "anomalies": anomalies_passeport(d, i),
+        "releve": datetime.fromtimestamp(passeport["lu_a"], timezone.utc).isoformat(),
+        # False : le BMS a vidé le passeport (batterie redémarrée depuis), les
+        # valeurs affichées sont celles du dernier relevé complet.
+        "a_jour": actuel is not None and passeport_rempli(actuel),
+    }
+
+
+def _passeport(n: int, suffixe: str, nom: str, champ: str, **kwargs) -> DescriptionCapteur:
+    """Grandeur du passeport du pack n, telle que le BMS la donne."""
+    i = n - 1
+    return DescriptionCapteur(
+        key=f"pack_{n}_{suffixe}", name=f"pack {n} {nom}",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=lambda d: passeport_fiable(d, i)[champ],
+        present=lambda d: (passeport_fiable(d, i) or {}).get(champ) is not None,
+        **kwargs,
+    )
 
 
 def _energie_requise(d: Donnees) -> float:
@@ -677,6 +788,51 @@ CAPTEURS: tuple[DescriptionCapteur, ...] = (
             "tls_contigu": d.rpc("Sys.GetMemory").get("tlsContig"),
         },
     ),
+    # Uptime : la même information que « démarrage », lisible d'un coup d'œil
+    # et traçable (une chute à 0 dans l'historique = un redémarrage).
+    DescriptionCapteur(
+        key="batterie_uptime", name="batterie uptime", icon="mdi:timer-outline",
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        suggested_unit_of_measurement=UnitOfTime.HOURS,
+        suggested_display_precision=1,
+        device_class=SensorDeviceClass.DURATION, state_class=MESURE,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=uptime_batterie,
+        present=lambda d: uptime_batterie(d) is not None,
+    ),
+    DescriptionCapteur(
+        key="shelly_uptime", name="Shelly uptime", icon="mdi:timer-outline",
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        suggested_unit_of_measurement=UnitOfTime.HOURS,
+        suggested_display_precision=1,
+        device_class=SensorDeviceClass.DURATION, state_class=MESURE,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=uptime_shelly,
+        present=lambda d: uptime_shelly(d) is not None,
+        shelly=True,
+    ),
+    DescriptionCapteur(
+        key="sens_autorises", name="sens autorisés", icon="mdi:swap-vertical-circle",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=sens_autorises,
+        present=lambda d: sens_autorises(d) is not None,
+        attributs=lambda d: {"fault_level": d.proprietes.get("faultLevel")},
+    ),
+    _limite_produit("produit_charge_max", "produit charge max", "CHARGE_MAX_LIMIT"),
+    _limite_produit("produit_decharge_max", "produit décharge max", "DISCHARGE_MAX_LIMIT"),
+    _limite_produit(
+        "produit_sortie_min", "produit sortie min", "OUTPUT_MIN_LIMIT",
+        attributs=lambda d: {
+            "modele": limites_produit(d).get("SELECTED_PRODUCT_MODEL"),
+            "entrees_pv": limites_produit(d).get("PV_PORT_COUNT"),
+            "entrees_pv_max": limites_produit(d).get("PV_PORT_MAX"),
+            "prises_secours": limites_produit(d).get("GRID_OFF_PORT_COUNT"),
+            "rs485": limites_produit(d).get("RS485_PRESENT"),
+            "ethernet": limites_produit(d).get("ETH_PRESENT"),
+            "passeport_batterie": limites_produit(d).get("BATTERY_PASSPORT_ENABLE"),
+            "version_rapport": limites_produit(d).get("MQTT_REPORT_VERSION"),
+        },
+    ),
     # ---- Santé des packs ----
     DescriptionCapteur(
         key="sante_min", name="santé minimale", icon="mdi:battery-heart-variant",
@@ -798,6 +954,34 @@ def _capteurs_pack(n: int) -> tuple[DescriptionCapteur, ...]:
             present=lambda d: present(d) and d.memoire is not None and d.memoire.sante(
                 i, capacite_pack(pack(d).get("sn"), pack(d).get("packType"))) is not None,
         ),
+        # ---- Passeport batterie : valeurs du BMS, affichées seulement si
+        # elles passent les vérifications de diagnostic.py ----
+        DescriptionCapteur(
+            key=f"pack_{n}_passeport", name=f"pack {n} passeport",
+            icon="mdi:card-account-details-outline",
+            entity_category=EntityCategory.DIAGNOSTIC,
+            valeur=lambda d: etat_passeport(d, i),
+            present=lambda d: etat_passeport(d, i) is not None,
+            attributs=lambda d: attributs_passeport(d, i),
+        ),
+        _passeport(n, "cycles", "cycles", "cycles", icon="mdi:battery-sync",
+                   state_class=SensorStateClass.TOTAL_INCREASING),
+        _passeport(n, "energie_echangee", "énergie échangée", "energie_echangee_kwh",
+                   native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+                   device_class=SensorDeviceClass.ENERGY,
+                   state_class=SensorStateClass.TOTAL_INCREASING),
+        _passeport(n, "degradation", "dégradation", "degradation_pct",
+                   native_unit_of_measurement=PERCENTAGE, state_class=MESURE,
+                   icon="mdi:battery-heart-variant"),
+        _passeport(n, "capacite_restante_bms", "capacité restante (BMS)",
+                   "energie_restante_kwh",
+                   native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+                   device_class=SensorDeviceClass.ENERGY_STORAGE, state_class=MESURE),
+        _passeport(n, "capacite_nominale_bms", "capacité nominale (BMS)",
+                   "capacite_nominale_ah", native_unit_of_measurement="Ah",
+                   icon="mdi:battery-high"),
+        # Pas de capteur de température : celle du passeport date de son
+        # dernier relevé complet, celle du pack (ci-dessus) est en direct.
     )
 
 

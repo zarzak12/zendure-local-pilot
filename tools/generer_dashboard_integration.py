@@ -264,6 +264,18 @@ TEXTES = [
                 name: Firmware (module réseau)
               - entity: sensor.{P}_batterie_demarrage
                 name: Dernier démarrage
+              - entity: sensor.{P}_batterie_uptime
+                name: En marche depuis
+              - entity: sensor.{P}_sens_autorises
+                name: Sens autorisés
+              - entity: sensor.{P}_pack_1_passeport
+                name: Passeport batterie
+              - entity: sensor.{P}_pack_1_cycles
+                name: Cycles (BMS)
+              - entity: sensor.{P}_pack_1_energie_echangee
+                name: Énergie échangée (BMS)
+              - entity: sensor.{P}_pack_1_degradation
+                name: Perte de capacité (BMS)
               - entity: sensor.{P}_compteur_charge_reseau
                 name: Énergie chargée (compteur batterie)
               - entity: sensor.{P}_compteur_sortie_maison

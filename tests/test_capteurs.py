@@ -54,6 +54,8 @@ class _EntityDescription:
     device_class: str | None = None
     state_class: str | None = None
     native_unit_of_measurement: str | None = None
+    suggested_unit_of_measurement: str | None = None
+    suggested_display_precision: int | None = None
     entity_category: str | None = None
 
 
@@ -161,7 +163,8 @@ def _charge(nom: str):
     return module
 
 
-for _nom in ("const", "calculs", "memoire", "zendure", "shelly", "coordinator", "entity"):
+for _nom in ("const", "calculs", "diagnostic", "memoire", "zendure", "shelly", "coordinator",
+             "entity"):
     _charge(_nom)
 _module("voluptuous", Schema=lambda *a, **k: None, Required=lambda *a, **k: a[0],
         Optional=lambda *a, **k: a[0], Coerce=lambda *a: None, All=lambda *a: None,
@@ -1191,7 +1194,7 @@ async def _rien():
 def _coord_console(reponses):
     return types.SimpleNamespace(
         zendure=_FausseConsole(reponses), _console={}, _console_lue_a={},
-        _console_absente=set(), _console_echeances={}, data=None,
+        _console_absente=set(), _console_echeances={}, _passeports={}, data=None,
         async_request_refresh=_rien)
 
 
@@ -1312,6 +1315,124 @@ def test_commande_directe_garde_le_voyant():
     assert services.masquer_secrets({"server": "x", "password": "s3cret", "l": [{"psk": "k"}],
                                      "vide": {"password": ""}}) == {
         "server": "x", "password": "***", "l": [{"psk": "***"}], "vide": {"password": ""}}
+
+# --------------------------------------------------------------------------
+# Passeport batterie (Device.GetPack) : valeurs relevées sur la 4000 réelle le
+# 17/12/2026 à 16:57, 42 min après un démarrage. Numéro de série fictif.
+# --------------------------------------------------------------------------
+PASSEPORT_VIDE = {
+    "sn": "BEAAXXXXX000001", "packType": 70, "socLevel": 10, "maxTemp": 2850,
+    "batSysSocPct": 11, "batInitRtePct": 94, "batRemRtePct": 48, "batRteFadePct": 100,
+    "batCalendarLifeYears": 15, "batCapEndThrdPct": 70, "soc20InitPowerW": 4019,
+    "batRateCapAh": 0, "batRemCapAh": 0, "batRateEngkWh": 0, "batRemAvlEngkWh": 0,
+    "batSysRateVoltV": 0, "batCycleLifeNbr": 0, "batCycleNbr": 0,
+    "batAccuChDischTotalEngkWh": 0, "batCapDegRatePct": 0,
+}
+PASSEPORT_REMPLI = {
+    **PASSEPORT_VIDE, "socLevel": 11,
+    "batRateCapAh": 314, "batRemCapAh": 314, "batRateEngkWh": 8, "batRemAvlEngkWh": 8,
+    "batSysMinVoltV": 21.6, "batSysMaxVoltV": 29.2, "batSysRateVoltV": 25.6,
+    "batAccuChDischTotalEngkWh": 589.2, "batAccuChDischTotalCapAh": 22433,
+    "batCycleLifeNbr": 10000, "batCycleNbr": 44, "batTempInforDegC": 11,
+    "staticTempLowLmtDegC": -20, "staticTempHighLmtDegC": 60,
+    "deepDischCountNbr": 0, "overChCountNbr": 0,
+}
+
+
+def _avec_pack(pack, passeports=None):
+    console = {**CONSOLE_REELLE, "Device.GetPack": {"packData": [pack], "code": 200}}
+    d = _avec_console(console)
+    d.passeports = passeports or {}
+    return d
+
+
+def test_passeport_lu_tel_que_le_bms_le_donne():
+    retenir = coordinator.retenir_passeports
+    passeports = {}
+    # Juste après un démarrage : passeport vide, rien n'est retenu ni affiché
+    retenir(passeports, {"packData": [PASSEPORT_VIDE]}, 100.0)
+    assert passeports == {}
+    d = _avec_pack(PASSEPORT_VIDE, passeports)
+    assert _valeur("pack_1_passeport", d) == "En attente du BMS"
+    for cle in ("pack_1_cycles", "pack_1_energie_echangee", "pack_1_degradation"):
+        assert _valeur(cle, d) == "INDISPONIBLE", cle
+    # Passeport complet : valeurs du BMS, sans calcul
+    retenir(passeports, {"packData": [PASSEPORT_REMPLI]}, LU_A)
+    d = _avec_pack(PASSEPORT_REMPLI, passeports)
+    assert _valeur("pack_1_passeport", d) == "Vérifié"
+    assert _valeur("pack_1_cycles", d) == 44
+    assert _valeur("pack_1_energie_echangee", d) == 589.2
+    assert _valeur("pack_1_degradation", d) == 0
+    assert _valeur("pack_1_capacite_nominale_bms", d) == 314
+    assert _valeur("pack_1_capacite_restante_bms", d) == 8
+    attributs = capteurs.attributs_passeport(d, 0)
+    assert attributs["anomalies"] == [] and attributs["a_jour"] is True
+    assert attributs["charge_echangee_ah"] == 22433 and attributs["tension_nominale_v"] == 25.6
+    # Les champs incohérents du BMS ne sont pas repris
+    assert not any("rte" in k.lower() or "soc20" in k.lower() for k in attributs)
+    # Batterie redémarrée : le BMS vide le passeport, le dernier relevé reste
+    retenir(passeports, {"packData": [PASSEPORT_VIDE]}, LU_A + 600)
+    d = _avec_pack(PASSEPORT_VIDE, passeports)
+    assert _valeur("pack_1_cycles", d) == 44
+    assert capteurs.attributs_passeport(d, 0)["a_jour"] is False
+    # Sans console : rien
+    assert _valeur("pack_1_passeport", _avec_console(console={})) == "INDISPONIBLE"
+
+
+def test_passeport_incoherent_n_est_pas_affiche():
+    diagnostic = sys.modules["zlp.diagnostic"]
+    assert diagnostic.verifier_passeport(PASSEPORT_REMPLI, 8.0) == []
+    for defaut, motif in (
+        ({"batSysSocPct": 34, "socLevel": 10}, "SOC"),          # relevé du 17/12 au matin
+        ({"batRateEngkWh": 2}, "kWh"),                           # Ah × V incohérent
+        ({"batRemCapAh": 400}, "supérieure"),
+        ({"batCapDegRatePct": 30}, "dégradation"),
+        ({"batTempInforDegC": 45}, "température"),
+        ({"batCycleNbr": 900}, "cycles"),
+    ):
+        anomalies = diagnostic.verifier_passeport({**PASSEPORT_REMPLI, **defaut}, 8.0)
+        assert any(motif in a for a in anomalies), (defaut, anomalies)
+    # Capacité contredite par la table de l'intégration
+    assert diagnostic.verifier_passeport(PASSEPORT_REMPLI, 2.4)
+    passeports = {}
+    coordinator.retenir_passeports(
+        passeports, {"packData": [{**PASSEPORT_REMPLI, "batSysSocPct": 34}]}, LU_A)
+    d = _avec_pack(PASSEPORT_REMPLI, passeports)
+    assert _valeur("pack_1_passeport", d) == "Incohérent"
+    assert _valeur("pack_1_cycles", d) == "INDISPONIBLE"
+
+
+def test_uptime_sens_autorises_et_limites_produit():
+    d = _avec_console(proprietes={"faultLevel": 1})
+    assert _valeur("batterie_uptime", d) == 10                  # 640 s
+    assert _valeur("sens_autorises", d) == "Charge seule"
+    assert _valeur("sens_autorises", _avec_console(proprietes={"faultLevel": 0})) \
+        == "Charge et décharge"
+    assert _valeur("sens_autorises", _avec_console()) == "INDISPONIBLE"
+    assert _valeur("batterie_uptime", _avec_console(console={})) == "INDISPONIBLE"
+    d.shelly = {"sys": {"uptime": 7265}}
+    assert _valeur("shelly_uptime", d) == 121
+    # Extrait réel de Sys.GetZenconfig, réduit aux clés utiles
+    texte = ("CONFIG_IDF_TARGET_ESP32C3=y\nCONFIG_DEVELOPER=\"X\"\n"
+             "CONFIG_SELECTED_PRODUCT_MODEL=\"solarFlow4000MixPro\"\n"
+             "CONFIG_PV_PORT_COUNT=2\nCONFIG_CHARGE_MAX_LIMIT=4000\n"
+             "CONFIG_DISCHARGE_MAX_LIMIT=5000\nCONFIG_OUTPUT_MIN_LIMIT=50\n"
+             "CONFIG_RS485_PRESENT=y\n# CONFIG_ZEN_ETH_RECLAIM_WIFI is not set\n"
+             "# CONFIG_PV_REVERSE_ENABLE is not set\nCONFIG_BATTERY_PASSPORT_ENABLE=y\n")
+    config = sys.modules["zlp.diagnostic"].lire_zenconfig(texte)
+    assert config == {"SELECTED_PRODUCT_MODEL": "solarFlow4000MixPro", "PV_PORT_COUNT": 2,
+                      "CHARGE_MAX_LIMIT": 4000, "DISCHARGE_MAX_LIMIT": 5000,
+                      "OUTPUT_MIN_LIMIT": 50, "RS485_PRESENT": True,
+                      "BATTERY_PASSPORT_ENABLE": True}
+    import asyncio
+    c = _coord_console({"Sys.GetZenconfig": {"text": texte, "size": 8122, "code": 200}})
+    asyncio.run(coordinator.CoordinateurZendure._lire_console(c, 0))
+    assert c._console["Sys.GetZenconfig"] == {"config": config}
+    d = _avec_console({**CONSOLE_REELLE, "Sys.GetZenconfig": {"config": config}})
+    assert _valeur("produit_sortie_min", d) == 50
+    assert _valeur("produit_charge_max", d) == 4000
+    assert _valeur("produit_decharge_max", d) == 5000
+    assert _valeur("produit_sortie_min", _avec_console()) == "INDISPONIBLE"
 
 
 if __name__ == "__main__":

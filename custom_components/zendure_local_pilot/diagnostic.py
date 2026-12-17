@@ -1,0 +1,199 @@
+"""Informations de diagnostic de la console locale, vérifiées avant affichage.
+
+Les valeurs du passeport batterie sont celles que **le BMS fournit lui-même**
+(cycles, énergie échangée, capacités nominale et restante, dégradation) :
+l'intégration ne les recalcule pas. Elle les confronte seulement à d'autres
+sources (le reste de la même réponse, la table des capacités de
+l'intégration, leur cohérence interne) et n'affiche que ce qui résiste.
+
+Constaté le 17/12/2026 (BMS 1.0.51, module réseau 3.0.34) : le passeport est
+vide (tout à 0) pendant un moment après chaque démarrage de la batterie, puis
+se remplit. On garde donc le dernier passeport complet d'un démarrage à
+l'autre. Quelques champs restent incohérents même une fois le passeport
+rempli : rendement « restant » à 48 % avec une baisse de rendement de 100 %,
+puissances à 20 % et 80 % de SOC identiques. Ils ne sont pas repris.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# faultLevel du rapport : sens de fonctionnement autorisés, d'après le code
+# de la console officielle (faultText). Pas une gravité de panne : vaut 1
+# (charge seule) sur une batterie saine arrivée à son SOC minimum.
+SENS_AUTORISES = {
+    0: "Charge et décharge",
+    1: "Charge seule",
+    2: "Décharge seule",
+    3: "Bloquée",
+}
+
+# ---- Sys.GetZenconfig : configuration de compilation du module réseau ----
+
+# Seules ces clés sont retenues : le reste (broches, tampons, journaux)
+# n'apprend rien d'utile et la réponse complète pèse 8 Ko.
+ZENCONFIG_RETENUS = (
+    "SELECTED_PRODUCT_MODEL", "CHARGE_MAX_LIMIT", "DISCHARGE_MAX_LIMIT",
+    "OUTPUT_MIN_LIMIT", "PV_PORT_COUNT", "PV_PORT_MAX", "GRID_OFF_PORT_COUNT",
+    "RS485_PRESENT", "ETH_PRESENT", "BATTERY_PASSPORT_ENABLE",
+    "MQTT_REPORT_VERSION",
+)
+
+_LIGNE_CONFIG = re.compile(r"^CONFIG_([A-Z0-9_]+)=(.*)$")
+_LIGNE_ABSENTE = re.compile(r"^# CONFIG_([A-Z0-9_]+) is not set$")
+
+
+def lire_zenconfig(texte: Any) -> dict[str, Any]:
+    """Clés utiles d'un fichier sdkconfig : « y » → True, nombres → int."""
+    if not isinstance(texte, str):
+        return {}
+    config: dict[str, Any] = {}
+    for ligne in texte.splitlines():
+        ligne = ligne.strip()
+        if m := _LIGNE_ABSENTE.match(ligne):
+            if m.group(1) in ZENCONFIG_RETENUS:
+                config[m.group(1)] = False
+            continue
+        m = _LIGNE_CONFIG.match(ligne)
+        if not m or m.group(1) not in ZENCONFIG_RETENUS:
+            continue
+        valeur = m.group(2)
+        if valeur == "y":
+            config[m.group(1)] = True
+        elif re.fullmatch(r"-?[0-9]+", valeur):
+            config[m.group(1)] = int(valeur)
+        else:
+            config[m.group(1)] = valeur.strip('"')
+    return config
+
+
+# ---- Device.GetPack : passeport batterie ----
+
+# Tant que ces champs valent 0, le BMS n'a pas encore transmis le passeport.
+CHAMPS_REMPLIS = ("batRateCapAh", "batRateEngkWh", "batSysRateVoltV", "batCycleLifeNbr")
+
+
+def nombre(valeur: Any) -> float | None:
+    if isinstance(valeur, bool):
+        return None
+    try:
+        return float(valeur)
+    except (TypeError, ValueError):
+        return None
+
+
+def passeport_rempli(pack: dict[str, Any]) -> bool:
+    return all((nombre(pack.get(c)) or 0) > 0 for c in CHAMPS_REMPLIS)
+
+
+def _ecart_relatif(a: float, b: float) -> float:
+    return abs(a - b) / max(abs(b), 1e-9)
+
+
+def verifier_passeport(pack: dict[str, Any], capacite_kwh: float | None) -> list[str]:
+    """Incohérences d'un passeport rempli. Liste vide : on peut le croire.
+
+    `capacite_kwh` : capacité nominale du pack selon l'intégration (préfixe du
+    numéro de série), pour un recoupement indépendant du BMS.
+    """
+    v = {c: nombre(pack.get(c)) for c in (
+        "batRateCapAh", "batRemCapAh", "batRateEngkWh", "batSysRateVoltV",
+        "batSysMinVoltV", "batSysMaxVoltV", "batSysSocPct", "socLevel",
+        "batTempInforDegC", "maxTemp", "batCycleNbr", "batAccuChDischTotalEngkWh",
+        "batCapDegRatePct")}
+    anomalies = []
+
+    # Le SOC du passeport et celui du pack, dans la même réponse.
+    if v["batSysSocPct"] is not None and v["socLevel"] is not None \
+            and abs(v["batSysSocPct"] - v["socLevel"]) > 5:
+        anomalies.append(
+            f"SOC du passeport {v['batSysSocPct']:g} % pour un pack à {v['socLevel']:g} %")
+
+    # Énergie nominale = capacité (Ah) × tension nominale.
+    if v["batRateCapAh"] and v["batSysRateVoltV"] and v["batRateEngkWh"] and _ecart_relatif(
+            v["batRateCapAh"] * v["batSysRateVoltV"] / 1000, v["batRateEngkWh"]) > 0.10:
+        anomalies.append(
+            f"{v['batRateCapAh']:g} Ah × {v['batSysRateVoltV']:g} V ne font pas "
+            f"{v['batRateEngkWh']:g} kWh")
+
+    # Capacité nominale : celle du BMS contre celle de l'intégration.
+    if capacite_kwh and v["batRateEngkWh"] and _ecart_relatif(
+            v["batRateEngkWh"], capacite_kwh) > 0.15:
+        anomalies.append(
+            f"capacité nominale {v['batRateEngkWh']:g} kWh selon le BMS, "
+            f"{capacite_kwh:g} kWh pour ce modèle de pack")
+
+    if v["batRemCapAh"] is not None and v["batRateCapAh"] \
+            and v["batRemCapAh"] > v["batRateCapAh"] * 1.02:
+        anomalies.append("capacité restante supérieure à la capacité nominale")
+
+    if v["batCapDegRatePct"] is not None and not 0 <= v["batCapDegRatePct"] <= 100:
+        anomalies.append(f"dégradation hors bornes ({v['batCapDegRatePct']:g} %)")
+
+    # Dégradation déclarée contre capacités déclarées.
+    if v["batCapDegRatePct"] is not None and v["batRemCapAh"] is not None and v["batRateCapAh"] \
+            and abs((1 - v["batRemCapAh"] / v["batRateCapAh"]) * 100
+                    - v["batCapDegRatePct"]) > 5:
+        anomalies.append(
+            f"dégradation {v['batCapDegRatePct']:g} % mais capacité restante "
+            f"{v['batRemCapAh']:g} Ah sur {v['batRateCapAh']:g} Ah")
+
+    if v["batSysMinVoltV"] and v["batSysMaxVoltV"] and v["batSysRateVoltV"] \
+            and not v["batSysMinVoltV"] <= v["batSysRateVoltV"] <= v["batSysMaxVoltV"]:
+        anomalies.append("tension nominale hors de la plage min–max")
+
+    # Température du passeport contre celle du pack (dixièmes de kelvin).
+    if v["batTempInforDegC"] is not None and v["maxTemp"] \
+            and abs(v["batTempInforDegC"] - (v["maxTemp"] - 2731) / 10) > 10:
+        anomalies.append(
+            f"température {v['batTempInforDegC']:g} °C contre "
+            f"{(v['maxTemp'] - 2731) / 10:g} °C mesurés sur le pack")
+
+    # Cycles déclarés contre énergie échangée : un cycle complet fait passer
+    # deux fois la capacité nominale (charge puis décharge). Tolérance large :
+    # le BMS compte aussi les cycles partiels à sa façon.
+    if v["batCycleNbr"] is not None and v["batAccuChDischTotalEngkWh"] and v["batRateEngkWh"]:
+        equivalents = v["batAccuChDischTotalEngkWh"] / (2 * v["batRateEngkWh"])
+        if not equivalents * 0.5 - 5 <= v["batCycleNbr"] <= equivalents * 2 + 5:
+            anomalies.append(
+                f"{v['batCycleNbr']:g} cycles déclarés pour {equivalents:.0f} cycles "
+                "équivalents d'énergie échangée")
+    return anomalies
+
+
+def _champ(pack: dict[str, Any], cle: str) -> float | int | None:
+    n = nombre(pack.get(cle))
+    if n is None:
+        return None
+    return int(n) if n == int(n) else round(n, 2)
+
+
+def resume_passeport(pack: dict[str, Any]) -> dict[str, Any]:
+    """Valeurs retenues, telles que le BMS les donne, avec des noms lisibles."""
+    return {
+        "cycles": _champ(pack, "batCycleNbr"),
+        "energie_echangee_kwh": _champ(pack, "batAccuChDischTotalEngkWh"),
+        "charge_echangee_ah": _champ(pack, "batAccuChDischTotalCapAh"),
+        "capacite_nominale_ah": _champ(pack, "batRateCapAh"),
+        "capacite_restante_ah": _champ(pack, "batRemCapAh"),
+        "energie_nominale_kwh": _champ(pack, "batRateEngkWh"),
+        "energie_restante_kwh": _champ(pack, "batRemAvlEngkWh"),
+        "degradation_pct": _champ(pack, "batCapDegRatePct"),
+        "tension_nominale_v": _champ(pack, "batSysRateVoltV"),
+        "tension_min_v": _champ(pack, "batSysMinVoltV"),
+        "tension_max_v": _champ(pack, "batSysMaxVoltV"),
+        "temperature_c": _champ(pack, "batTempInforDegC"),
+        "decharges_profondes": _champ(pack, "deepDischCountNbr"),
+        "surcharges": _champ(pack, "overChCountNbr"),
+        "minutes_trop_chaud": _champ(pack, "aboveUpExtrTempTimeMin"),
+        "minutes_trop_froid": _champ(pack, "belowLoExtrTempTimeMin"),
+        "minutes_charge_trop_chaud": _champ(pack, "aboveUpExtrTempChTimeMin"),
+        "minutes_charge_trop_froid": _champ(pack, "belowLoExtrTempChTimeMin"),
+        # Constantes de fiche technique, données par le BMS.
+        "cycles_garantis": _champ(pack, "batCycleLifeNbr"),
+        "duree_de_vie_ans": _champ(pack, "batCalendarLifeYears"),
+        "fin_de_vie_capacite_pct": _champ(pack, "batCapEndThrdPct"),
+        "temperature_stockage_min_c": _champ(pack, "staticTempLowLmtDegC"),
+        "temperature_stockage_max_c": _champ(pack, "staticTempHighLmtDegC"),
+    }

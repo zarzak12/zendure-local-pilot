@@ -238,8 +238,28 @@ minute :
 |---|---|
 | Compteurs tenus par la batterie | `compteur_charge_reseau`, `compteur_sortie_maison`, `compteur_pv`, `compteur_sortie_secours` (kWh, pour le tableau Énergie) |
 | Qui pilote ? | `hems` (état, planning et compteur en attributs), `hems_actif`, `mode_local`, `esclave_powerhub` |
-| Diagnostic | `firmware` (versions des modules), `batterie_demarrage`, `connexion_reseau` (Ethernet ou Wi-Fi), `memoire_libre`, `cloud_zendure`, `mqtt_ha`, `mise_a_jour_batterie` |
+| Diagnostic | `firmware` (versions des modules), `batterie_demarrage`, `batterie_uptime`, `shelly_uptime`, `sens_autorises`, `connexion_reseau` (Ethernet ou Wi-Fi), `memoire_libre`, `cloud_zendure`, `mqtt_ha`, `mise_a_jour_batterie` |
+| Passeport batterie, par pack | `pack_1_passeport` (état et toutes les valeurs en attributs), `pack_1_cycles`, `pack_1_energie_echangee`, `pack_1_degradation`, `pack_1_capacite_nominale_bms` (Ah), `pack_1_capacite_restante_bms` (kWh) |
+| Limites du produit | `produit_charge_max`, `produit_decharge_max`, `produit_sortie_min` (entrées PV, prises de secours, RS485, Ethernet en attributs) |
 | Configuration | `select.…_mode_connexion` (cloud ou local), `switch.…_rapport_securite` (mode local seulement), `button.…_redemarrer_batterie` |
+
+**Passeport batterie.** Ce sont les valeurs que le BMS fournit lui-même :
+cycles, énergie échangée depuis la mise en service, capacités nominale et
+restante, perte de capacité. L'intégration ne les recalcule pas. Elle les
+vérifie avant de les afficher : SOC du passeport contre SOC du pack,
+Ah × V contre kWh, capacité contre celle connue pour ce modèle de pack,
+température contre celle du pack, cycles contre énergie échangée. Si une
+vérification échoue, `pack_1_passeport` passe à « Incohérent », les
+anomalies sont listées en attribut et les autres capteurs du passeport
+deviennent indisponibles. Le BMS vide le passeport à chaque démarrage de la
+batterie et ne le renvoie qu'au bout d'un moment (« En attente du BMS ») :
+l'intégration garde entre-temps le dernier relevé complet (attribut `a_jour`
+à false). Les champs de rendement du passeport, contradictoires sur le BMS
+1.0.51, ne sont pas repris.
+
+**Sens autorisés** (`faultLevel`) : charge et décharge, charge seule,
+décharge seule ou bloquée. Ce n'est pas un défaut : une batterie saine
+arrivée à son SOC minimum est en « Charge seule ».
 
 Changer le mode de connexion ou le rapport de sécurité **redémarre la
 batterie** (environ une minute). En mode local, l'application Zendure ne la
