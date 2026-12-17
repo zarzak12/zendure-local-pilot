@@ -31,7 +31,7 @@ from .const import (
 )
 from .memoire import NB_PACKS_MAX, Memoire
 from .shelly import ClientShelly, ErreurShelly
-from .zendure import ClientZendure, ErreurZendure, MethodeInconnue
+from .zendure import ClientZendure, ErreurZendure, MethodeInconnue, masquer_secrets
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +43,11 @@ CONSOLE_A_LIRE: dict[str, int] = {
     "HEMS.GetLcnStatus": INTERVALLE_CONSOLE,
     "HEMS.GetLcnTopology": INTERVALLE_CONSOLE,
     "Energy.GetLedger": INTERVALLE_CONSOLE,
+    "Device.GetInfo": INTERVALLE_CONSOLE,
+    "MQTT.GetConfig": INTERVALLE_CONSOLE,
+    "HA.Mqtt.GetStatus": INTERVALLE_CONSOLE,
+    "Sys.GetMemory": INTERVALLE_CONSOLE,
+    "OTA.GetStatus": INTERVALLE_CONSOLE,
     "Device.GetVer": INTERVALLE_VERSIONS,
 }
 
@@ -150,6 +155,11 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         self._id_script: int | None = None
         self.memoire = Memoire()
         self._store: Store = Store(hass, 1, f"{DOMAIN}.{entree.entry_id}")
+        # Numéro de série et modèle retenus d'un démarrage à l'autre : si la
+        # batterie ne répond pas au démarrage de Home Assistant, les entités
+        # restent rattachées au bon appareil au lieu d'en créer un fantôme.
+        self._store_identite: Store = Store(hass, 1, f"{DOMAIN}.{entree.entry_id}.identite")
+        self.identite: dict[str, str] = {}
         self._script_arrete_depuis: float | None = None
         self._repli_fait = False
         self._code_embarque: str | None = None
@@ -296,6 +306,9 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
 
     async def async_charger_memoire(self) -> None:
         """Recharge la mémoire ; à la première installation, reprend le YAML."""
+        identite = await self._store_identite.async_load()
+        if isinstance(identite, dict):
+            self.identite = {k: str(v) for k, v in identite.items() if v}
         self.memoire = Memoire.depuis_dict(await self._store.async_load())
         if not self.memoire.amorcee:
             reprises = self.memoire.amorcer(await _anciennes_valeurs(self.hass))
@@ -380,12 +393,28 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
 
         await self._repli_si_script_arrete(donnees, dt_util.now().timestamp())
 
+        self._retenir_identite(donnees)
         self.memoire.mettre_a_jour(donnees, dt_util.now())
         donnees.memoire = self.memoire
         # Sauvegarde différée : écrire sur disque toutes les 5 s userait la
         # carte SD pour rien. Au pire, une coupure perd une minute de cumul.
         self._store.async_delay_save(self.memoire.en_dict, 60)
         return donnees
+
+    def _retenir_identite(self, donnees: Donnees) -> None:
+        identite = identite_a_retenir(self.identite, donnees)
+        if identite is not None:
+            self.identite = identite
+            self._store_identite.async_delay_save(lambda: dict(self.identite), 5)
+
+    @property
+    def sn(self) -> str:
+        """Numéro de série courant, ou le dernier connu si la batterie se tait."""
+        return (self.data.sn if self.data else "") or self.identite.get("sn", "")
+
+    @property
+    def produit(self) -> str:
+        return (self.data.produit if self.data else "") or self.identite.get("produit", "")
 
     def async_update_listeners(self) -> None:
         super().async_update_listeners()
@@ -443,7 +472,7 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
                 attente = INTERVALLE_SONDAGE * 2 if self._console else INTERVALLE_CONSOLE * 5
                 self._console_echeances[methode] = maintenant + attente
                 return
-            self._console[methode] = reponse
+            self._console[methode] = masquer_secrets(reponse)
             self._console_lue_a[methode] = maintenant
             self._console_echeances[methode] = maintenant + intervalle
 
@@ -496,6 +525,14 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
     async def ecrire_kvs(self, cle: str, valeur: Any) -> None:
         await self.shelly.kvs_ecrire(cle, valeur)
         await self.async_request_refresh()
+
+
+def identite_a_retenir(connue: dict[str, str], donnees: Donnees) -> dict[str, str] | None:
+    """Nouvelle identité à mémoriser, ou None si rien n'a changé."""
+    if not donnees.sn:
+        return None
+    nouvelle = {"sn": donnees.sn, "produit": donnees.produit or connue.get("produit", "")}
+    return None if nouvelle == connue else nouvelle
 
 
 def version_du_script(code: str) -> str | None:

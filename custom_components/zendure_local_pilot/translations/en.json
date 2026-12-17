@@ -83,6 +83,13 @@
           "1": "Clamp 2 (em1:1)",
           "2": "Clamp 3 (em1:2)"
         }
+      },
+      "mode_connexion": {
+        "name": "Connection mode",
+        "state": {
+          "cloud": "Cloud",
+          "local": "Local (no cloud)"
+        }
       }
     }
   },

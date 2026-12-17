@@ -62,6 +62,7 @@ def entites_revendiquees(nb_packs: int) -> set[str]:
     ids |= {f"button.{PREFIXE}_{d.key}" for d in BOUTONS}
 
     ids.add(f"switch.{PREFIXE}_regulation")
+    ids.add(f"switch.{PREFIXE}_rapport_securite")
     ids |= {f"switch.{PREFIXE}_{a[0]}" for a in AFFICHAGE}
     ids.add(f"update.{PREFIXE}_{CLE_MAJ}")
     return ids

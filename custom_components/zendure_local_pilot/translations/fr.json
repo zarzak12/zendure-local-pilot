@@ -83,6 +83,13 @@
           "1": "Pince 2 (em1:1)",
           "2": "Pince 3 (em1:2)"
         }
+      },
+      "mode_connexion": {
+        "name": "Mode de connexion",
+        "state": {
+          "cloud": "Cloud",
+          "local": "Local (sans cloud)"
+        }
       }
     }
   },

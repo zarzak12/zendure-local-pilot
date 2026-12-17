@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from typing import Any
 
 import aiohttp
@@ -43,6 +44,20 @@ class VerrouModbus(ErreurRpc):
     C'est le cas d'un PowerHub raccordé en RS485 : il prend le contrôle
     exclusif de la batterie, qui refuse alors toute commande venue d'ailleurs.
     """
+
+
+# Clés masquées dans tout ce qui vient de la console : HA.Mqtt.GetConfig et
+# Wifi.GetConfig renvoient par exemple leur mot de passe en clair.
+_SECRETS = re.compile(r"password|passwd|secret|token|psk", re.IGNORECASE)
+
+
+def masquer_secrets(valeur: Any) -> Any:
+    if isinstance(valeur, dict):
+        return {k: ("***" if _SECRETS.search(str(k)) and v not in (None, "") else masquer_secrets(v))
+                for k, v in valeur.items()}
+    if isinstance(valeur, list):
+        return [masquer_secrets(v) for v in valeur]
+    return valeur
 
 
 # Méthodes de la console locale (firmware du module réseau 3.x), toutes en

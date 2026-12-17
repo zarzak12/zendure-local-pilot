@@ -13,6 +13,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 
 from .const import CONF_MIGRER, CONF_NB_PACKS, DEFAUT_NB_PACKS, DOMAIN
 from .coordinator import CoordinateurZendure
@@ -73,6 +74,20 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await coordinateur.async_sauver_memoire()
         retirer_services(hass)
     return decharge
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: ConfigEntry, appareil: dr.DeviceEntry
+) -> bool:
+    """Autorise la suppression d'un appareil depuis l'interface.
+
+    Tout sauf la batterie en service : typiquement l'appareil « Zendure
+    SolarFlow » vide créé par les versions antérieures à 1.5.1 quand Home
+    Assistant démarrait sans réponse de la batterie.
+    """
+    coordinateur = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    sn = coordinateur.sn if coordinateur is not None else ""
+    return not (sn and (DOMAIN, sn) in appareil.identifiers)
 
 
 async def _recharger(hass: HomeAssistant, entry: ConfigEntry) -> None:

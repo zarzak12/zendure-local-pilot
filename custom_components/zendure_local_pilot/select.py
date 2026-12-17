@@ -10,12 +10,14 @@ from homeassistant.components.select import SelectEntity, SelectEntityDescriptio
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MODES, VC_MODE
 from .coordinator import CoordinateurZendure, Donnees
 from .entity import EntiteZendure
+from .zendure import ErreurZendure
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -25,6 +27,8 @@ class DescriptionChoix(SelectEntityDescription):
     valeur: Callable[[Donnees], str | None]
     ecrire: Callable[[CoordinateurZendure, str], Any]
     shelly: bool = False
+    # Réglage lu et écrit par la console locale : indisponible sans elle.
+    console: str | None = None
 
 
 def _i(source: dict[str, Any], cle: str) -> int | None:
@@ -87,6 +91,26 @@ async def _ecrire_canal(coord: CoordinateurZendure, option: str) -> None:
     await coord.ecrire_kvs("zendure_em", int(option))
 
 
+# ---------------------------------------------------------------------------
+# Mode de connexion de la batterie (console locale, HEMS.SetLocal)
+# ---------------------------------------------------------------------------
+OPTIONS_CONNEXION = ["cloud", "local"]
+
+
+def _lire_connexion(d: Donnees) -> str | None:
+    etat = d.rpc("Sys.GetStatus")
+    if "localMode" not in etat:
+        return None
+    return "local" if etat["localMode"] else "cloud"
+
+
+async def _ecrire_connexion(coord: CoordinateurZendure, option: str) -> None:
+    # La batterie redémarre pour appliquer le nouveau mode ; le rapport de
+    # sécurité garde sa valeur actuelle.
+    await coord.changer_mode_local(option == "local")
+    await coord.async_request_refresh()
+
+
 CHOIX: tuple[DescriptionChoix, ...] = (
     DescriptionChoix(
         key="mode",
@@ -125,6 +149,16 @@ CHOIX: tuple[DescriptionChoix, ...] = (
         ecrire=_ecrire_canal,
         shelly=True,
     ),
+    DescriptionChoix(
+        key="mode_connexion",
+        translation_key="mode_connexion",
+        icon="mdi:cloud-sync-outline",
+        options=OPTIONS_CONNEXION,
+        entity_category=EntityCategory.CONFIG,
+        valeur=_lire_connexion,
+        ecrire=_ecrire_connexion,
+        console="Sys.GetStatus",
+    ),
 )
 
 
@@ -150,6 +184,8 @@ class ChoixZendure(EntiteZendure, SelectEntity):
     def available(self) -> bool:
         if self.entity_description.shelly:
             return CoordinatorEntity.available.fget(self)
+        if self.entity_description.console:
+            return super().available and self.entity_description.console in self.coordinator.data.console
         return super().available
 
     @property
@@ -159,4 +195,7 @@ class ChoixZendure(EntiteZendure, SelectEntity):
         return self.entity_description.valeur(self.coordinator.data)
 
     async def async_select_option(self, option: str) -> None:
-        await self.entity_description.ecrire(self.coordinator, option)
+        try:
+            await self.entity_description.ecrire(self.coordinator, option)
+        except ErreurZendure as err:
+            raise HomeAssistantError(str(err)) from err

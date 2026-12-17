@@ -282,6 +282,17 @@ def demarrage_batterie(d: Donnees) -> datetime | None:
     return instant.replace(second=0, microsecond=0)
 
 
+def connexion_reseau(d: Donnees) -> str | None:
+    info = d.rpc("Device.GetInfo")
+    if not info:
+        return None
+    if info.get("ethGotIp"):
+        return "Ethernet"
+    if info.get("ip") and info.get("ip") != "0.0.0.0":
+        return "Wi-Fi"
+    return "Aucune"
+
+
 def _energie_requise(d: Donnees) -> float:
     return round(
         max(_i(d.proprietes, "socSet") / echelle_soc(d.proprietes)
@@ -630,6 +641,31 @@ CAPTEURS: tuple[DescriptionCapteur, ...] = (
         device_class=SensorDeviceClass.TIMESTAMP, entity_category=EntityCategory.DIAGNOSTIC,
         valeur=demarrage_batterie,
         present=lambda d: demarrage_batterie(d) is not None,
+    ),
+    DescriptionCapteur(
+        key="connexion_reseau", name="batterie connexion", icon="mdi:lan",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=connexion_reseau,
+        present=lambda d: connexion_reseau(d) is not None,
+        attributs=lambda d: {"ip": d.rpc("Device.GetInfo").get("ip"),
+                             "lien_ethernet": d.rpc("Device.GetInfo").get("ethConnected"),
+                             "api_locale": d.rpc("Device.GetInfo").get("localApi")},
+    ),
+    DescriptionCapteur(
+        # Le module réseau de la 4000 (ESP32-C3) n'a que ~200 Ko de mémoire
+        # vive. À suivre si la batterie redémarre d'elle-même.
+        key="memoire_libre", name="batterie mémoire libre", icon="mdi:memory",
+        native_unit_of_measurement=UnitOfInformation.BYTES,
+        device_class=SensorDeviceClass.DATA_SIZE, state_class=MESURE,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=lambda d: int(d.rpc("Sys.GetMemory")["internalFree"]),
+        present=lambda d: isinstance(d.rpc("Sys.GetMemory").get("internalFree"), (int, float)),
+        attributs=lambda d: {
+            "plus_grand_bloc": d.rpc("Sys.GetMemory").get("internalLargest"),
+            "fragmentation_pct": d.rpc("Sys.GetMemory").get("internalFragPct"),
+            "utilisee_pct": d.rpc("Sys.GetMemory").get("internalUsedPct"),
+            "tls_contigu": d.rpc("Sys.GetMemory").get("tlsContig"),
+        },
     ),
     # ---- Santé des packs ----
     DescriptionCapteur(

@@ -38,9 +38,11 @@ class EntiteZendure(CoordinatorEntity[CoordinateurZendure]):
 
     @property
     def device_info(self) -> DeviceInfo:
-        donnees = self.coordinator.data
-        sn = donnees.sn if donnees else ""
-        modele = nom_modele(donnees.produit if donnees else None)
+        # Le dernier numéro de série connu, même batterie muette : sinon un
+        # démarrage sans réponse de la batterie créait un appareil fantôme
+        # « Zendure SolarFlow », sans entité.
+        sn = self.coordinator.sn
+        modele = nom_modele(self.coordinator.produit or None)
         return DeviceInfo(
             identifiers={(DOMAIN, sn or self.coordinator.entree.entry_id)},
             manufacturer="Zendure",

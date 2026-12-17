@@ -12,12 +12,14 @@ from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
 from .coordinator import CoordinateurZendure
-from .entity import EntiteShelly
+from .entity import EntiteShelly, EntiteZendure
+from .zendure import ErreurZendure
 
 # Préférences d'affichage du tableau de bord (ex-input_boolean de la version
 # YAML) : clé, nom, icône, état initial.
@@ -34,6 +36,7 @@ async def async_setup_entry(
 ) -> None:
     coordinateur: CoordinateurZendure = hass.data[DOMAIN][entree.entry_id]
     ajouter([InterrupteurRegulation(coordinateur),
+             InterrupteurRapportSecurite(coordinateur),
              *(InterrupteurAffichage(coordinateur, *a) for a in AFFICHAGE)])
 
 
@@ -107,3 +110,45 @@ class InterrupteurRegulation(EntiteShelly, SwitchEntity):
             # bien eu lieu et ne doit pas être signalé comme un échec.
             pass
         await self.coordinator.async_request_refresh()
+
+
+class InterrupteurRapportSecurite(EntiteZendure, SwitchEntity):
+    """Rapport de sécurité du mode local (« Safety report » de la console).
+
+    En mode local, la batterie peut continuer d'envoyer ses codes d'erreur et
+    ses journaux au cloud Zendure. Le réglage n'existe qu'en mode local :
+    l'interrupteur est indisponible en mode cloud. Le changer redémarre la
+    batterie (HEMS.SetLocal).
+    """
+
+    _attr_name = "Rapport de sécurité"
+    _attr_icon = "mdi:shield-alert-outline"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinateur: CoordinateurZendure) -> None:
+        super().__init__(coordinateur, "rapport_securite", domaine="switch")
+
+    @property
+    def available(self) -> bool:
+        return (super().available
+                and bool(self.coordinator.data.rpc("Sys.GetStatus").get("localMode")))
+
+    @property
+    def is_on(self) -> bool | None:
+        if self.coordinator.data is None:
+            return None
+        valeur = self.coordinator.data.rpc("Sys.GetStatus").get("safetyReport")
+        return bool(valeur) if valeur is not None else None
+
+    async def _ecrire(self, actif: bool) -> None:
+        try:
+            await self.coordinator.changer_mode_local(True, actif)
+        except ErreurZendure as err:
+            raise HomeAssistantError(f"Rapport de sécurité : {err}") from err
+        await self.coordinator.async_request_refresh()
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._ecrire(True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._ecrire(False)

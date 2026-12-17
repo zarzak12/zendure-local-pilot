@@ -9,7 +9,6 @@ réécriture.
 from __future__ import annotations
 
 import logging
-import re
 from typing import Any
 
 import voluptuous as vol
@@ -21,7 +20,7 @@ from .calculs import echelle_soc
 from .const import DOMAIN, PLAFOND_DEFAUT, PLAFOND_MAX, VC_CHARGE_MAX, VC_DECHARGE_MAX
 from .coordinator import CoordinateurZendure, Donnees
 from .shelly import ErreurShelly
-from .zendure import ErreurZendure
+from .zendure import ErreurZendure, masquer_secrets
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -79,21 +78,6 @@ SCHEMA_RPC = vol.Schema({
     vol.Required("method"): cv.string,
     vol.Optional("params"): dict,
 })
-
-# Clés masquées dans la réponse d'un appel RPC : HA.Mqtt.GetConfig renvoie
-# par exemple le mot de passe du broker en clair, et la réponse d'un service
-# finit dans les traces d'automatisation.
-_SECRETS = re.compile(r"password|passwd|secret|token|psk", re.IGNORECASE)
-
-
-def masquer_secrets(valeur: Any) -> Any:
-    if isinstance(valeur, dict):
-        return {k: ("***" if _SECRETS.search(str(k)) and v not in (None, "") else masquer_secrets(v))
-                for k, v in valeur.items()}
-    if isinstance(valeur, list):
-        return [masquer_secrets(v) for v in valeur]
-    return valeur
-
 
 def commande_depuis_appel(donnees: dict[str, Any]) -> dict[str, Any]:
     """Champs du service set_control → propriétés de Device.SetControl."""

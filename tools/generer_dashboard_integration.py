@@ -182,6 +182,104 @@ TEXTES = [
                 name: Redéployer le script
           - type: heading
             heading: Réglages avancés (KVS Shelly)"""),
+    # Alerte quand un autre pilote que le script tient la batterie
+    ("""          - type: markdown
+            text_only: true
+            content: >-
+              <ha-alert alert-type="info">Aide</ha-alert>Réglages lus par le script""",
+     f"""          - type: markdown
+            text_only: true
+            content: >-
+              <ha-alert alert-type="warning">Un autre pilote tient la batterie</ha-alert>
+              {{% if is_state('binary_sensor.{P}_hems_actif', 'on') %}}Le **HEMS Zendure**
+              réécrit les consignes : sors la batterie du HEMS dans l'application
+              Zendure.{{% endif %}}
+              {{% if is_state('binary_sensor.{P}_esclave_powerhub', 'on') %}}La batterie
+              est **esclave du PowerHub** (RS485) : elle n'exécute plus les consignes
+              du script.{{% endif %}}
+            visibility:
+              - condition: or
+                conditions:
+                  - condition: state
+                    entity: binary_sensor.{P}_hems_actif
+                    state: 'on'
+                  - condition: state
+                    entity: binary_sensor.{P}_esclave_powerhub
+                    state: 'on'
+          - type: markdown
+            text_only: true
+            content: >-
+              <ha-alert alert-type="info">Aide</ha-alert>Réglages lus par le script"""),
+    # Console locale de la batterie, avant le bloc du script du Shelly
+    ("""          - type: heading
+            heading: Script du Shelly
+            heading_style: title""",
+     f"""          - type: heading
+            heading: Batterie (console locale)
+            heading_style: title
+            badges:
+              - type: entity
+                entity: sensor.{P}_hems
+                name: HEMS
+                show_state: true
+                show_icon: true
+                color: '#01a180'
+                state_content: [name, state]
+                tap_action: {{action: more-info}}
+          - type: markdown
+            text_only: true
+            content: >-
+              <ha-alert alert-type="info">Aide</ha-alert>Lu sur la console locale
+              de la batterie (firmware 3.x), une fois par minute. Changer le
+              **mode de connexion** ou le **rapport de sécurité** redémarre la
+              batterie (environ une minute). En mode **local**, l'application
+              Zendure ne la pilote plus à distance. Les **compteurs** sont tenus
+              par la batterie elle-même, depuis sa mise en service.
+            visibility: *vis_help2
+          - type: entities
+            show_header_toggle: false
+            entities:
+              - entity: binary_sensor.{P}_hems_actif
+                name: HEMS Zendure actif
+              - entity: binary_sensor.{P}_esclave_powerhub
+                name: Esclave du PowerHub
+              - entity: select.{P}_mode_connexion
+                name: Mode de connexion
+              - entity: switch.{P}_rapport_securite
+                name: Rapport de sécurité
+              - entity: binary_sensor.{P}_cloud_zendure
+                name: Cloud Zendure
+              - entity: binary_sensor.{P}_mqtt_ha
+                name: MQTT vers Home Assistant
+              - entity: sensor.{P}_connexion_reseau
+                name: Connexion
+              - entity: sensor.{P}_memoire_libre
+                name: Mémoire libre
+              - entity: binary_sensor.{P}_mise_a_jour_batterie
+                name: Mise à jour en cours
+              - entity: sensor.{P}_firmware
+                name: Firmware (module réseau)
+              - entity: sensor.{P}_batterie_demarrage
+                name: Dernier démarrage
+              - entity: sensor.{P}_compteur_charge_reseau
+                name: Énergie chargée (compteur batterie)
+              - entity: sensor.{P}_compteur_sortie_maison
+                name: Énergie rendue (compteur batterie)
+          - type: markdown
+            text_only: true
+            content: >-
+              {{% set c = states('sensor.{P}_compteur_charge_reseau') | float(0) %}}
+              {{% set s = states('sensor.{P}_compteur_sortie_maison') | float(0) %}}
+              **Rendement global depuis la mise en service** :
+              {{{{ (s / c * 100) | round(1) if c > 0 else '—' }}}} %
+              (sortie maison ÷ charge réseau, sans PV)
+            visibility:
+              - condition: state
+                entity: sensor.{P}_compteur_charge_reseau
+                state_not: unavailable
+          - type: heading
+            heading: Script du Shelly
+            heading_style: title"""),
     # Les scripts de réglage deviennent des entités modifiables directement
     ("""          - type: tile
             entity: script.zendure_solarflow4000mix_set_soc

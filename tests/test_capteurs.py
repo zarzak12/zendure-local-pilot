@@ -1066,6 +1066,60 @@ def test_hems_maitre_avec_planning():
     assert _valeur("hems", _avec_console(console)) == "Inconnu (42)"
 
 
+CONSOLE_RESEAU = {
+    "Device.GetInfo": {"ip": "10.0.0.38", "localApi": True, "ethSupported": True,
+                       "ethConnected": True, "ethGotIp": True, "code": 200},
+    "MQTT.GetConfig": {"connected": True, "url": "mqtts://broker:8884", "net": "ETH", "code": 200},
+    "HA.Mqtt.GetStatus": {"connected": True, "code": 200},
+    "Sys.GetMemory": {"internalFree": 27420, "internalLargest": 9216, "internalFragPct": 66,
+                      "internalUsedPct": 86, "tlsContig": 18432, "code": 200},
+    "OTA.GetStatus": {"otaStarted": False, "currentStepText": "IDLE", "totalProgress": 0,
+                      "code": 200},
+}
+
+
+def test_etat_reseau_et_systeme():
+    d = _avec_console({**CONSOLE_REELLE, **CONSOLE_RESEAU})
+    assert _valeur("connexion_reseau", d) == "Ethernet"
+    assert _valeur("memoire_libre", d) == 27420
+    assert _binaire("cloud_zendure", d) is True
+    assert _binaire("mqtt_ha", d) is True
+    assert _binaire("mise_a_jour_batterie", d) is False
+    wifi = dict(CONSOLE_RESEAU["Device.GetInfo"], ethGotIp=False, ip="10.0.0.39")
+    assert _valeur("connexion_reseau", _avec_console({"Device.GetInfo": wifi})) == "Wi-Fi"
+    rien = dict(wifi, ip="0.0.0.0")
+    assert _valeur("connexion_reseau", _avec_console({"Device.GetInfo": rien})) == "Aucune"
+    vide = _avec_console(console={})
+    for cle in ("connexion_reseau", "memoire_libre"):
+        assert _valeur(cle, vide) == "INDISPONIBLE", cle
+    for cle in ("cloud_zendure", "mqtt_ha", "mise_a_jour_batterie"):
+        assert _binaire(cle, vide) == "INDISPONIBLE", cle
+
+
+def test_mode_de_connexion():
+    lire = choix._lire_connexion
+    assert lire(_avec_console()) == "cloud"
+    local = dict(CONSOLE_REELLE, **{"Sys.GetStatus": {"localMode": True, "safetyReport": True}})
+    assert lire(_avec_console(local)) == "local"
+    assert lire(_avec_console(console={})) is None
+    mode = next(c for c in choix.CHOIX if c.key == "mode_connexion")
+    assert mode.options == ["cloud", "local"] and mode.console == "Sys.GetStatus"
+
+
+def test_identite_retenue_contre_l_appareil_fantome():
+    """Batterie muette au démarrage : on garde le dernier SN connu, sinon
+    Home Assistant crée un appareil « Zendure SolarFlow » vide."""
+    retenir = coordinator.identite_a_retenir
+    d = _donnees(RAPPORT_REEL)
+    assert retenir({}, d) == {"sn": "EEE3NDP6P250210", "produit": "solarFlow4000MixPro"}
+    assert retenir({"sn": "EEE3NDP6P250210", "produit": "solarFlow4000MixPro"}, d) is None
+    assert retenir({"sn": "A", "produit": "p"}, coordinator.Donnees()) is None
+    muette = types.SimpleNamespace(data=coordinator.Donnees(),
+                                   identite={"sn": "EEE3NDP6P250210", "produit": "solarFlow4000MixPro"})
+    assert coordinator.CoordinateurZendure.sn.fget(muette) == "EEE3NDP6P250210"
+    assert coordinator.CoordinateurZendure.produit.fget(muette) == "solarFlow4000MixPro"
+
+
 def test_reponses_rpc():
     zendure = sys.modules["zlp.zendure"]
     lire = zendure.interpreter_reponse_rpc
@@ -1127,7 +1181,13 @@ def test_lecture_console_economise_la_batterie():
     # 61 s plus tard : tout sauf les versions (horaires) et la méthode absente
     asyncio.run(lire(c, 1061))
     nouvelles = [m for m, _ in c.zendure.appels[len(lues):]]
-    assert nouvelles == ["Sys.GetStatus", "HEMS.GetLcnStatus", "Energy.GetLedger"]
+    assert nouvelles == [m for m, i in coordinator.CONSOLE_A_LIRE.items()
+                         if i == 60 and m != "HEMS.GetLcnTopology"]
+    assert "Device.GetVer" not in nouvelles
+    # Ce qui est conservé est masqué : jamais de mot de passe dans les données
+    c3 = _coord_console({"MQTT.GetConfig": {"connected": True, "password": "x"}})
+    asyncio.run(lire(c3, 0))
+    assert c3._console["MQTT.GetConfig"] == {"connected": True, "password": "***"}
     # Batterie occupée : on s'arrête au premier délai dépassé
     c2 = _coord_console({"Sys.GetStatus": zendure.ErreurZendure("délai")})
     asyncio.run(lire(c2, 0))

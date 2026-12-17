@@ -12,6 +12,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -145,6 +146,35 @@ BINAIRES: tuple[DescriptionBinaire, ...] = (
         valeur=lambda d: _booleen(d.rpc("Sys.GetStatus"), "localMode"),
         present=lambda d: "localMode" in d.rpc("Sys.GetStatus"),
         attributs=lambda d: {"rapport_securite": d.rpc("Sys.GetStatus").get("safetyReport")},
+    ),
+    DescriptionBinaire(
+        key="cloud_zendure",
+        name="Cloud Zendure connecté",
+        device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=lambda d: _booleen(d.rpc("MQTT.GetConfig"), "connected"),
+        present=lambda d: "connected" in d.rpc("MQTT.GetConfig"),
+        attributs=lambda d: {"broker": d.rpc("MQTT.GetConfig").get("url"),
+                             "liaison": d.rpc("MQTT.GetConfig").get("net")},
+    ),
+    DescriptionBinaire(
+        key="mqtt_ha",
+        name="MQTT vers HA connecté",
+        device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=lambda d: _booleen(d.rpc("HA.Mqtt.GetStatus"), "connected"),
+        present=lambda d: "connected" in d.rpc("HA.Mqtt.GetStatus"),
+    ),
+    DescriptionBinaire(
+        key="mise_a_jour_batterie",
+        name="Mise à jour de la batterie",
+        icon="mdi:update",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=lambda d: _booleen(d.rpc("OTA.GetStatus"), "otaStarted"),
+        present=lambda d: "otaStarted" in d.rpc("OTA.GetStatus"),
+        attributs=lambda d: {"etape": d.rpc("OTA.GetStatus").get("currentStepText"),
+                             "progression": d.rpc("OTA.GetStatus").get("totalProgress"),
+                             "echec": d.rpc("OTA.GetStatus").get("failReasonText")},
     ),
     DescriptionBinaire(
         key="esclave_powerhub",

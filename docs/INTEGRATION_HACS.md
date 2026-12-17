@@ -238,9 +238,17 @@ minute :
 |---|---|
 | Compteurs tenus par la batterie | `compteur_charge_reseau`, `compteur_sortie_maison`, `compteur_pv`, `compteur_sortie_secours` (kWh, pour le tableau Énergie) |
 | Qui pilote ? | `hems` (état, planning et compteur en attributs), `hems_actif`, `mode_local`, `esclave_powerhub` |
-| Diagnostic | `firmware` (versions des modules), `batterie_demarrage` |
+| Diagnostic | `firmware` (versions des modules), `batterie_demarrage`, `connexion_reseau` (Ethernet ou Wi-Fi), `memoire_libre`, `cloud_zendure`, `mqtt_ha`, `mise_a_jour_batterie` |
+| Configuration | `select.…_mode_connexion` (cloud ou local), `switch.…_rapport_securite` (mode local seulement) |
 
-Sur un firmware plus ancien, ces entités restent indisponibles.
+Changer le mode de connexion ou le rapport de sécurité **redémarre la
+batterie** (environ une minute). En mode local, l'application Zendure ne la
+pilote plus à distance.
+
+Sur un firmware plus ancien, ces entités restent indisponibles. Tout est
+regroupé dans la section **Batterie (console locale)** de la vue Réglages du
+tableau de bord ; une alerte apparaît dans la vue Zendure quand le HEMS ou le
+PowerHub tient la batterie à la place du script.
 
 La santé est estimée comme dans la version YAML : énergie DC échangée
 rapportée à au moins 25 points de SOC, filtre de plausibilité (40 à 130 % du
@@ -256,9 +264,9 @@ tout le monde, et aux installations venues du YAML de garder leur historique.
 
 | Domaine | Entités |
 |---|---|
-| `select` | Mode de régulation, injection PV, mode secours, pince lue |
+| `select` | Mode de régulation, injection PV, mode secours, pince lue, mode de connexion de la batterie |
 | `number` | Bornes SOC, plafonds onduleur, marges de charge et de décharge, consigne manuelle, délai de veille, réglages fins |
-| `switch` | Régulation (démarre ou arrête le script du Shelly) ; *Afficher l'aide* et *Afficher le PV* (préférences du tableau de bord) |
+| `switch` | Régulation (démarre ou arrête le script du Shelly) ; rapport de sécurité du mode local ; *Afficher l'aide* et *Afficher le PV* (préférences du tableau de bord) |
 | `binary_sensor` | Script en marche, veille, erreur, liaison batterie, réseau connecté, zéro soutirage, HEMS actif, mode local, esclave du PowerHub |
 
 Les réglages fins de la régulation (gain, zone morte, hystérésis, délai et
@@ -295,6 +303,11 @@ indéfiniment.
 même sans action de ta part (plantage, mise à jour du firmware, « Run on
 startup » oublié). C'est le repli de sécurité de l'automatisation de la
 version YAML ; il est signalé dans le journal.
+
+**Un appareil « Zendure SolarFlow » vide ?** Les versions antérieures à
+1.5.1 le créaient quand Home Assistant démarrait sans réponse de la batterie.
+Il est sans effet : supprime-le depuis sa page (⋮ → *Supprimer*). Depuis la
+1.5.1, l'intégration retient le numéro de série et ne le recrée plus.
 
 **Une batterie muette ne fait pas tout disparaître.** Les entités issues du
 Shelly restent lisibles et modifiables : c'est justement le moment où l'on
