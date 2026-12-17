@@ -17,6 +17,9 @@ secrets.yaml
 tests/releves/*
 !tests/releves/README.md
 
+# --- Notes personnelles sur la console locale de la batterie : jamais publiées ---
+docs/CONSOLE_LOCALE.md
+
 # --- Python (intégration HACS) ---
 __pycache__/
 *.py[cod]

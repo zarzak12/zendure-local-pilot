@@ -65,3 +65,53 @@ redeploy_script:
     entry_id:
       selector:
         text:
+
+set_local_mode:
+  fields:
+    mode:
+      required: true
+      example: cloud
+      selector:
+        select:
+          options:
+            - cloud
+            - local
+    rapport_securite:
+      selector:
+        boolean:
+    entry_id:
+      selector:
+        text:
+
+set_control:
+  fields:
+    ac_mode:
+      selector:
+        select:
+          options:
+            - charge
+            - decharge
+    input_limit:
+      selector:
+        number: {min: 0, max: 5000, step: 10, unit_of_measurement: W}
+    output_limit:
+      selector:
+        number: {min: 0, max: 5000, step: 10, unit_of_measurement: W}
+    entry_id:
+      selector:
+        text:
+
+call_rpc:
+  fields:
+    method:
+      required: true
+      example: HEMS.GetLcnStatus
+      selector:
+        text:
+    params:
+      example: '{"cursor": 0, "maxRecords": 20}'
+      selector:
+        object:
+    entry_id:
+      selector:
+        text:

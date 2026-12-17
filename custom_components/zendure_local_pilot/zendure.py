@@ -9,7 +9,7 @@ from typing import Any
 
 import aiohttp
 
-from .const import DELAI_HTTP
+from .const import DELAI_HTTP, DELAI_RPC
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -22,6 +22,39 @@ TAILLE_MAX_ECRITURE = 480
 
 class ErreurZendure(Exception):
     """La batterie est injoignable ou répond quelque chose d'inattendu."""
+
+
+class ErreurRpc(ErreurZendure):
+    """La console locale a répondu, mais par un refus."""
+
+    def __init__(self, methode: str, code: int | None, message: str) -> None:
+        super().__init__(f"{methode} : {message}")
+        self.methode = methode
+        self.code = code
+
+
+class MethodeInconnue(ErreurRpc):
+    """Méthode absente de ce firmware (« Unknown method »)."""
+
+
+class VerrouModbus(ErreurRpc):
+    """Écriture refusée (HTTP 403) : un maître Modbus tient la batterie.
+
+    C'est le cas d'un PowerHub raccordé en RS485 : il prend le contrôle
+    exclusif de la batterie, qui refuse alors toute commande venue d'ailleurs.
+    """
+
+
+# Méthodes de la console locale (firmware du module réseau 3.x), toutes en
+# POST /rpc. Lecture seule : aucune ne modifie la batterie.
+RPC_LECTURE = (
+    "Device.GetStatus", "Device.GetInfo", "Device.GetVer", "Device.GetPack",
+    "Device.GetError", "Sys.GetStatus", "Sys.GetMemory", "Sys.GetZenconfig",
+    "HEMS.GetLcnStatus", "HEMS.GetLcnTopology", "HEMS.GetConfig",
+    "HEMS.GetPriceTimeList", "Energy.GetLedger", "Energy.ExportJson",
+    "OTA.GetStatus", "Wifi.GetConfig", "MQTT.GetConfig", "HA.Mqtt.GetStatus",
+    "HA.Mqtt.GetConfig",
+)
 
 
 class ClientZendure:
@@ -90,3 +123,68 @@ class ClientZendure:
         except aiohttp.ClientError as err:
             raise ErreurZendure(f"écriture refusée : {err}") from err
         _LOGGER.debug("écrit sur %s : %s", self._hote, proprietes)
+
+    async def rpc(self, methode: str, params: dict[str, Any] | None = None,
+                  delai: float = DELAI_RPC) -> dict[str, Any]:
+        """Appelle une méthode de la console locale (POST /rpc).
+
+        Le numéro de série n'est pas exigé. Le serveur web de la batterie n'a
+        que deux connexions simultanées : ne pas l'interroger en rafale.
+        """
+        if not self._hote:
+            raise ErreurZendure("adresse de la batterie inconnue")
+        demande: dict[str, Any] = {"method": methode}
+        if params is not None:
+            demande["params"] = params
+        corps = json.dumps(demande, separators=(",", ":"))
+        if len(corps.encode()) > TAILLE_MAX_ECRITURE:
+            raise ErreurZendure(
+                f"{methode} : {len(corps.encode())} octets, au-delà de ce que "
+                f"l'appareil accepte ({TAILLE_MAX_ECRITURE})")
+        try:
+            async with self._session.post(
+                f"http://{self._hote}/rpc",
+                data=corps,
+                headers={"Content-Type": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=delai),
+            ) as rep:
+                statut = rep.status
+                texte = await rep.text()
+        except asyncio.TimeoutError as err:
+            raise ErreurZendure(f"{methode} : pas de réponse à temps") from err
+        except aiohttp.ClientError as err:
+            raise ErreurZendure(f"{methode} : {err}") from err
+        return interpreter_reponse_rpc(methode, statut, texte)
+
+
+def interpreter_reponse_rpc(methode: str, statut: int, texte: str) -> dict[str, Any]:
+    """Traduit la réponse HTTP de la console en données ou en exception.
+
+    Formes constatées : 200 avec un objet JSON (« code »: 200) ; 400 avec
+    {"error": "Unknown method", "code": 404} pour une méthode absente ; 403
+    sans message quand un maître Modbus (PowerHub en RS485) tient la batterie.
+    """
+    try:
+        donnees = json.loads(texte) if texte else {}
+    except json.JSONDecodeError:
+        donnees = {}
+    if not isinstance(donnees, dict):
+        donnees = {}
+    # « error » signale un refus ; « message » seul accompagne aussi des
+    # réponses acceptées (HEMS.SetLocal : « mode switch requested (not
+    # master, this device only) »). La console officielle ne juge que le
+    # statut HTTP.
+    message = str(donnees.get("error") or (donnees.get("message") if statut >= 400 else "") or "")
+    if statut == 403:
+        raise VerrouModbus(methode, 403,
+                           "refusé : la batterie est pilotée par un maître Modbus "
+                           "(PowerHub en RS485)")
+    # 404 nu : firmware sans console du tout (pas de route /rpc).
+    if (statut == 404 or "unknown method" in message.lower()
+            or "method is invalid" in message.lower()):
+        raise MethodeInconnue(methode, donnees.get("code"), "méthode inconnue de ce firmware")
+    if statut >= 400 or message:
+        raise ErreurRpc(methode, statut, message or f"HTTP {statut}")
+    if not donnees:
+        raise ErreurRpc(methode, statut, "réponse vide ou illisible")
+    return donnees

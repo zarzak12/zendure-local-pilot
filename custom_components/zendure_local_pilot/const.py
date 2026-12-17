@@ -33,6 +33,14 @@ DEFAUT_NB_PACKS: Final = 4
 INTERVALLE_SONDAGE: Final = 5
 DELAI_HTTP: Final = 20
 
+# Console locale de la batterie (POST /rpc, firmware du module réseau 3.x).
+# Ce qu'elle apporte (état du HEMS, compteurs d'énergie, versions) change
+# lentement : une lecture par minute suffit, et ménage un serveur web qui
+# n'accepte que deux connexions à la fois.
+INTERVALLE_CONSOLE: Final = 60
+INTERVALLE_VERSIONS: Final = 3600
+DELAI_RPC: Final = 8
+
 # ---------------------------------------------------------------------------
 # Réglages avancés, stockés dans le KVS du Shelly (clé -> (mini, maxi, pas))
 # ---------------------------------------------------------------------------

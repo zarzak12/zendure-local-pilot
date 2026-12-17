@@ -25,6 +25,9 @@ class DescriptionBinaire(BinarySensorEntityDescription):
     valeur: Callable[[Donnees], bool | None]
     shelly: bool = False
     attributs: Callable[[Donnees], dict[str, Any]] | None = None
+    # Indisponible plutôt qu'« inconnu » quand la donnée n'existe pas
+    # (firmware sans console locale, par exemple).
+    present: Callable[[Donnees], bool] = lambda d: True
 
 
 def _en_veille(d: Donnees) -> bool | None:
@@ -49,6 +52,24 @@ def _defaut(d: Donnees) -> bool | None:
 def _reseau_connecte(d: Donnees) -> bool | None:
     try:
         return int(d.proprietes["gridState"]) == 1
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _booleen(source: dict[str, Any], cle: str) -> bool | None:
+    valeur = source.get(cle)
+    return bool(valeur) if valeur is not None else None
+
+
+def esclave_powerhub(d: Donnees) -> bool | None:
+    """La batterie obéit-elle à un PowerHub (esclave Modbus du RS485) ?
+
+    slaveAddr différent de 0 suffit, même RS485 débranché : la batterie
+    n'exécute alors plus aucune consigne extérieure (constaté le 29/11/2026).
+    Remède : slaveAddr à 0 puis redémarrage de la batterie.
+    """
+    try:
+        return int(d.proprietes["slaveAddr"]) != 0
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -107,6 +128,33 @@ BINAIRES: tuple[DescriptionBinaire, ...] = (
         valeur=lambda d: (d.reseau <= 0) if d.reseau is not None else None,
         shelly=True,
     ),
+    # ---- Qui pilote la batterie ? ----
+    DescriptionBinaire(
+        # Le HEMS réécrit les consignes à son rythme : tant qu'il tourne, ni
+        # le script ni HA ne tiennent la batterie.
+        key="hems_actif",
+        name="HEMS actif",
+        icon="mdi:home-lightning-bolt",
+        valeur=lambda d: _booleen(d.rpc("HEMS.GetLcnStatus"), "running"),
+        present=lambda d: "running" in d.rpc("HEMS.GetLcnStatus"),
+    ),
+    DescriptionBinaire(
+        key="mode_local",
+        name="Mode local",
+        icon="mdi:cloud-off-outline",
+        valeur=lambda d: _booleen(d.rpc("Sys.GetStatus"), "localMode"),
+        present=lambda d: "localMode" in d.rpc("Sys.GetStatus"),
+        attributs=lambda d: {"rapport_securite": d.rpc("Sys.GetStatus").get("safetyReport")},
+    ),
+    DescriptionBinaire(
+        key="esclave_powerhub",
+        name="Esclave du PowerHub",
+        icon="mdi:lan-connect",
+        valeur=esclave_powerhub,
+        present=lambda d: "slaveAddr" in d.proprietes,
+        attributs=lambda d: {"slave_addr": d.proprietes.get("slaveAddr"),
+                             "liaison_rs485": d.proprietes.get("powerhubStatus")},
+    ),
 )
 
 
@@ -150,6 +198,15 @@ class BinaireBatterie(EntiteZendure, _LectureBinaire, BinarySensorEntity):
                  description: DescriptionBinaire) -> None:
         super().__init__(coordinateur, description.key, "binary_sensor")
         self.entity_description = description
+
+    @property
+    def available(self) -> bool:
+        if not super().available:
+            return False
+        try:
+            return self.entity_description.present(self.coordinator.data)
+        except (TypeError, ValueError, KeyError):
+            return False
 
 
 class BinaireShelly(EntiteShelly, _LectureBinaire, BinarySensorEntity):

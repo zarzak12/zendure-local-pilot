@@ -22,16 +22,29 @@ from .const import (
     CONF_MAJ_AUTO,
     CONF_SHELLY_HOST,
     DOMAIN,
+    INTERVALLE_CONSOLE,
     INTERVALLE_SONDAGE,
+    INTERVALLE_VERSIONS,
     KVS_VERSION_SCRIPT,
     PREFIXE,
     SCRIPT_EMBARQUE,
 )
 from .memoire import NB_PACKS_MAX, Memoire
 from .shelly import ClientShelly, ErreurShelly
-from .zendure import ClientZendure, ErreurZendure
+from .zendure import ClientZendure, ErreurZendure, MethodeInconnue
 
 _LOGGER = logging.getLogger(__name__)
+
+# Méthodes de la console relues périodiquement, avec leur intervalle (s).
+# Pas Device.GetStatus : il redit le rapport déjà lu. Pas HA.Mqtt.GetConfig :
+# il renvoie le mot de passe du broker en clair.
+CONSOLE_A_LIRE: dict[str, int] = {
+    "Sys.GetStatus": INTERVALLE_CONSOLE,
+    "HEMS.GetLcnStatus": INTERVALLE_CONSOLE,
+    "HEMS.GetLcnTopology": INTERVALLE_CONSOLE,
+    "Energy.GetLedger": INTERVALLE_CONSOLE,
+    "Device.GetVer": INTERVALLE_VERSIONS,
+}
 
 # Script du Shelly arrêté depuis ce délai : batterie remise à 0 W.
 DELAI_REPLI_S = 30
@@ -47,6 +60,19 @@ class Donnees:
     kvs: dict[str, Any] = field(default_factory=dict)
     script: dict[str, Any] | None = None
     memoire: Memoire | None = None
+    # Dernières réponses de la console locale, par méthode (« Sys.GetStatus »…).
+    # Vide si le firmware n'a pas de console.
+    console: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Instant (horodatage) de chaque réponse : l'uptime n'a de sens qu'avec lui.
+    console_lue_a: dict[str, float] = field(default_factory=dict)
+
+    def rpc(self, methode: str) -> dict[str, Any]:
+        """Dernière réponse connue d'une méthode de la console, ou {}."""
+        return self.console.get(methode) or {}
+
+    @property
+    def console_disponible(self) -> bool:
+        return bool(self.console)
 
     @property
     def proprietes(self) -> dict[str, Any]:
@@ -130,6 +156,12 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         self.version_embarquee: str | None = None
         self._maj_tentee: str | None = None
         self.deploiement_en_cours = False
+        # Console locale : réponses conservées d'un relevé à l'autre, méthodes
+        # absentes de ce firmware (on cesse de les demander), échéances.
+        self._console: dict[str, dict[str, Any]] = {}
+        self._console_lue_a: dict[str, float] = {}
+        self._console_absente: set[str] = set()
+        self._console_echeances: dict[str, float] = {}
 
     # -- script de régulation embarqué ---------------------------------------
 
@@ -341,6 +373,11 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         else:
             donnees.erreur_batterie = "adresse de la batterie pas encore découverte"
 
+        if donnees.batterie_joignable:
+            await self._lire_console(dt_util.now().timestamp())
+        donnees.console = dict(self._console)
+        donnees.console_lue_a = dict(self._console_lue_a)
+
         await self._repli_si_script_arrete(donnees, dt_util.now().timestamp())
 
         self.memoire.mettre_a_jour(donnees, dt_util.now())
@@ -376,6 +413,81 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         await self.ecrire_batterie({"smartMode": 0, **proprietes})
         await asyncio.sleep(2)
         await self.ecrire_batterie({"smartMode": 1})
+
+    # -- console locale (POST /rpc) ------------------------------------------
+
+    async def _lire_console(self, maintenant: float) -> None:
+        """Relit les méthodes de la console dont l'échéance est passée.
+
+        Une méthode absente du firmware n'est plus jamais redemandée. Au
+        premier délai dépassé, on s'arrête là pour ce relevé : le serveur web
+        de la batterie est occupé, inutile d'empiler les demandes.
+        """
+        for methode, intervalle in CONSOLE_A_LIRE.items():
+            if methode in self._console_absente:
+                continue
+            if maintenant < self._console_echeances.get(methode, 0):
+                continue
+            try:
+                reponse = await self.zendure.rpc(methode)
+            except MethodeInconnue:
+                self._console_absente.add(methode)
+                self._console.pop(methode, None)
+                _LOGGER.debug("console : %s absente de ce firmware", methode)
+                continue
+            except ErreurZendure as err:
+                _LOGGER.debug("console : %s illisible (%s)", methode, err)
+                # Nouvel essai bientôt si la console a déjà répondu (simple
+                # encombrement), beaucoup plus tard sinon (firmware sans
+                # console qui ne répond pas proprement).
+                attente = INTERVALLE_SONDAGE * 2 if self._console else INTERVALLE_CONSOLE * 5
+                self._console_echeances[methode] = maintenant + attente
+                return
+            self._console[methode] = reponse
+            self._console_lue_a[methode] = maintenant
+            self._console_echeances[methode] = maintenant + intervalle
+
+    async def console_appeler(self, methode: str,
+                              params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Appel direct à la console, pour les services et les boutons."""
+        return await self.zendure.rpc(methode, params)
+
+    async def changer_mode_local(self, local: bool, rapport_securite: bool | None = None) -> None:
+        """Mode local (sans cloud Zendure) ou cloud, via HEMS.SetLocal.
+
+        D'après le code de la console, la batterie redémarre pour appliquer un
+        nouveau mode, et un maître de groupe HEMS entraîne tout le groupe.
+        Renvoyer le mode déjà en place ne fait rien : constaté le 17/12/2026
+        (réponse « not master, this device only », aucun redémarrage). Ce
+        n'est donc PAS un moyen de redémarrer la batterie. Le rapport de sécurité (codes d'erreur envoyés
+        au cloud malgré le mode local) n'a de sens qu'en mode local : comme la
+        console officielle, on ne l'envoie pas pour un retour au cloud.
+        """
+        params: dict[str, Any] = {"runOffline": 1 if local else 0}
+        if local and rapport_securite is not None:
+            params["subEvent"] = 1 if rapport_securite else 0
+        await self.zendure.rpc("HEMS.SetLocal", params)
+        # La console répondra mal pendant le redémarrage : on la relira après.
+        self._console_echeances.clear()
+
+    async def commande_directe(self, proprietes: dict[str, Any]) -> dict[str, Any]:
+        """Device.SetControl : écrit des propriétés par la console.
+
+        Différence utile avec /properties/write : un PowerHub maître du RS485
+        provoque un refus explicite (VerrouModbus) au lieu d'une écriture
+        acceptée puis effacée en silence. lampSwitch est toujours renvoyé avec
+        sa valeur actuelle : absent, le firmware le remettrait à 1 (voyant
+        allumé), comme le signale le code de la console officielle.
+        """
+        props = dict(proprietes)
+        if "lampSwitch" not in props:
+            actuel = (self.data.proprietes if self.data else {}).get("lampSwitch")
+            props["lampSwitch"] = 0 if actuel == 0 else 1
+        reponse = await self.zendure.rpc("Device.SetControl", {"properties": props})
+        if reponse.get("success") is False:
+            raise ErreurZendure(f"Device.SetControl refusé (code {reponse.get('code')})")
+        await self.async_request_refresh()
+        return reponse
 
     async def ecrire_composant_virtuel(self, composant: str, valeur: Any) -> None:
         await self.shelly.vc_ecrire(composant, valeur)

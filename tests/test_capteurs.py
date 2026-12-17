@@ -67,7 +67,8 @@ def _prepare_doublures():
 
     ha = _module("homeassistant")
     ha.__path__ = []
-    _module("homeassistant.core", HomeAssistant=object, ServiceCall=object, callback=lambda f: f)
+    _module("homeassistant.core", HomeAssistant=object, ServiceCall=object, callback=lambda f: f,
+            ServiceResponse=dict, SupportsResponse=types.SimpleNamespace(OPTIONAL="optional"))
     _module("homeassistant.config_entries", ConfigEntry=object,
             ConfigFlow=object, ConfigFlowResult=object, OptionsFlow=object)
     _module("homeassistant.const",
@@ -163,9 +164,9 @@ for _nom in ("const", "calculs", "memoire", "zendure", "shelly", "coordinator", 
     _charge(_nom)
 _module("voluptuous", Schema=lambda *a, **k: None, Required=lambda *a, **k: a[0],
         Optional=lambda *a, **k: a[0], Coerce=lambda *a: None, All=lambda *a: None,
-        Range=lambda **k: None)
+        Range=lambda **k: None, In=lambda *a: None)
 _module("homeassistant.exceptions", HomeAssistantError=Exception)
-_module("homeassistant.helpers.config_validation", string=str)
+_module("homeassistant.helpers.config_validation", string=str, boolean=bool)
 _charge("services")
 capteurs = _charge("sensor")
 nombres = _charge("number")
@@ -961,6 +962,224 @@ def test_repli_a_zero_si_le_script_s_arrete():
     for t in (0, 40):
         asyncio.run(repli(coord3, releve(False, sortie=0), t))
     assert coord3.zendure.ecritures == []
+
+
+# --------------------------------------------------------------------------
+# Console locale de la batterie (POST /rpc) : réponses réelles, cumuls arrondis
+# --------------------------------------------------------------------------
+CONSOLE_REELLE = {
+    "Sys.GetStatus": {"role": "unknown", "hemsRunning": False, "localMode": False,
+                      "safetyReport": False, "registered": True, "uptimeS": 640, "code": 200},
+    "HEMS.GetLcnStatus": {"running": False, "localMode": False, "lcnState": False,
+                          "cloudCtrl": False, "hubPresent": False, "role": "unknown",
+                          "sysState": 0, "code": 200},
+    "HEMS.GetLcnTopology": {"state": False, "brand": 0, "totalPower": 0, "tsCount": 0,
+                            "role": "unknown", "energyCount": 0, "onlineCount": 0,
+                            "tasks": [], "code": 200},
+    "Energy.GetLedger": {"sequence": 17881, "slotSeconds": 60, "ready": True, "channels": [
+        {"index": 0, "name": "outputHome", "wattMinutes": "4800000"},
+        {"index": 1, "name": "gridInput", "wattMinutes": "6000000"},
+        {"index": 2, "name": "packDischarge", "wattMinutes": "4799990"},
+        {"index": 3, "name": "packCharge", "wattMinutes": "5999990"},
+        {"index": 4, "name": "solar1", "wattMinutes": "0"},
+        {"index": 5, "name": "solar2", "wattMinutes": "0"},
+        {"index": 6, "name": "offgridOutput", "wattMinutes": "2"},
+        {"index": 8, "name": "offgrid2Output", "wattMinutes": "0"},
+    ], "code": 200},
+    "Device.GetVer": {"modules": [
+        {"module": "MASTER", "version": 8463}, {"module": "AC", "version": 8492},
+        {"module": "BMS_AB3600Pro", "version": 4147}, {"module": "ESP32", "version": 12322},
+        {"module": "BMS_AB2000", "version": 65535},
+    ], "code": 200},
+}
+LU_A = 1797497447.0
+
+
+def _avec_console(console=CONSOLE_REELLE, proprietes=None):
+    rapport = dict(RAPPORT_REEL)
+    if proprietes:
+        rapport["properties"] = {**RAPPORT_REEL["properties"], **proprietes}
+    d = _donnees(rapport)
+    d.console = dict(console)
+    d.console_lue_a = {m: LU_A for m in console}
+    return d
+
+
+def _binaire(cle, d):
+    for b in binaires.BINAIRES:
+        if b.key == cle:
+            return b.valeur(d) if b.present(d) else "INDISPONIBLE"
+    raise AssertionError(f"binaire absent : {cle}")
+
+
+def test_console_valeurs_reelles():
+    from datetime import datetime, timezone
+    d = _avec_console(proprietes={"slaveAddr": 1, "powerhubStatus": 1})
+    assert _valeur("compteur_charge_reseau", d) == 100.0   # 6 000 000 Wmin
+    assert _valeur("compteur_sortie_maison", d) == 80.0
+    assert _valeur("compteur_pv", d) == 0
+    assert _valeur("compteur_sortie_secours", d) == 0.0
+    assert _valeur("hems", d) == "Hors HEMS"
+    # 12322 = 0x3022 -> 3.0.34 ; 0xFFFF = BMS absent, non listé
+    assert _valeur("firmware", d) == "3.0.34"
+    assert capteurs.versions_modules(d) == {
+        "MASTER": "2.1.15", "AC": "2.1.44", "BMS_AB3600Pro": "1.0.51", "ESP32": "3.0.34"}
+    attendu = datetime.fromtimestamp(LU_A - 640, timezone.utc).replace(second=0, microsecond=0)
+    assert _valeur("batterie_demarrage", d) == attendu
+    assert _binaire("hems_actif", d) is False
+    assert _binaire("mode_local", d) is False
+    assert _binaire("esclave_powerhub", d) is True
+    assert _binaire("esclave_powerhub", _avec_console(proprietes={"slaveAddr": 0})) is False
+
+
+def test_console_absente_rend_indisponible():
+    """Firmware sans console : indisponible, jamais 0 ni « Hors HEMS »."""
+    d = _avec_console(console={})
+    for cle in ("compteur_charge_reseau", "compteur_pv", "hems", "firmware",
+                "batterie_demarrage"):
+        assert _valeur(cle, d) == "INDISPONIBLE", cle
+    for cle in ("hems_actif", "mode_local", "esclave_powerhub"):
+        assert _binaire(cle, d) == "INDISPONIBLE", cle
+    # Registre pas encore prêt : pas de compteur à 0 qui ferait plonger les statistiques
+    pas_pret = dict(CONSOLE_REELLE)
+    pas_pret["Energy.GetLedger"] = {**CONSOLE_REELLE["Energy.GetLedger"], "ready": False}
+    assert _valeur("compteur_charge_reseau", _avec_console(pas_pret)) == "INDISPONIBLE"
+
+
+def test_hems_maitre_avec_planning():
+    console = dict(CONSOLE_REELLE)
+    console["HEMS.GetLcnStatus"] = {"running": True, "sysState": 5, "role": "master",
+                                    "lcnState": True, "hubPresent": True}
+    console["HEMS.GetLcnTopology"] = {"brand": 13, "totalPower": 412, "onlineCount": 2,
+                                      "energyCount": 2, "tasks": [
+        {"startTs": 1797465600, "duration": 21600, "actionMode": 1, "actionValue": 1000,
+         "socLimit": 800, "isRepeat": 1}]}
+    d = _avec_console(console)
+    assert _valeur("hems", d) == "Maître, planning (charge)"
+    assert _binaire("hems_actif", d) is True
+    a = capteurs.attributs_hems(d)
+    assert a["compteur"] == "Shelly (CT1)" and a["compteur_puissance"] == 412
+    assert a["planning"] == [{"debut": "2026-12-17T00:00:00+00:00",
+                              "fin": "2026-12-17T06:00:00+00:00", "action": "charge",
+                              "puissance": 1000, "soc_limite": 800, "repete": True}]
+    console["HEMS.GetLcnStatus"] = {"sysState": 42}
+    assert _valeur("hems", _avec_console(console)) == "Inconnu (42)"
+
+
+def test_reponses_rpc():
+    zendure = sys.modules["zlp.zendure"]
+    lire = zendure.interpreter_reponse_rpc
+    assert lire("Sys.GetStatus", 200, '{"uptimeS": 5, "code": 200}')["uptimeS"] == 5
+    for statut, texte, attendue in (
+        (400, '{"error":"Unknown method","code":404}', zendure.MethodeInconnue),
+        (404, "Not Found", zendure.MethodeInconnue),                 # pas de console
+        (400, '{"error":"Specified method is invalid"}', zendure.MethodeInconnue),
+        (403, "", zendure.VerrouModbus),                             # PowerHub maître
+        (500, "", zendure.ErreurRpc),
+        (200, "pas du json", zendure.ErreurRpc),
+    ):
+        try:
+            lire("X.Y", statut, texte)
+        except attendue:
+            continue
+        raise AssertionError(f"{statut} {texte!r} : {attendue.__name__} attendue")
+    assert issubclass(zendure.VerrouModbus, zendure.ErreurZendure)
+
+
+class _FausseConsole:
+    def __init__(self, reponses):
+        self.reponses = reponses
+        self.appels = []
+
+    async def rpc(self, methode, params=None):
+        self.appels.append((methode, params))
+        r = self.reponses.get(methode)
+        if isinstance(r, Exception):
+            raise r
+        return r if r is not None else {"code": 200}
+
+
+async def _rien():
+    return None
+
+
+def _coord_console(reponses):
+    return types.SimpleNamespace(
+        zendure=_FausseConsole(reponses), _console={}, _console_lue_a={},
+        _console_absente=set(), _console_echeances={}, data=None,
+        async_request_refresh=_rien)
+
+
+def test_lecture_console_economise_la_batterie():
+    import asyncio
+    zendure = sys.modules["zlp.zendure"]
+    lire = coordinator.CoordinateurZendure._lire_console
+    reponses = dict(CONSOLE_REELLE)
+    reponses["HEMS.GetLcnTopology"] = zendure.MethodeInconnue("HEMS.GetLcnTopology", 404, "")
+    c = _coord_console(reponses)
+    asyncio.run(lire(c, 1000))
+    lues = [m for m, _ in c.zendure.appels]
+    assert lues == list(coordinator.CONSOLE_A_LIRE)
+    assert "HEMS.GetLcnTopology" not in c._console
+    # 30 s plus tard : rien n'est échu, aucune requête
+    asyncio.run(lire(c, 1030))
+    assert len(c.zendure.appels) == len(lues)
+    # 61 s plus tard : tout sauf les versions (horaires) et la méthode absente
+    asyncio.run(lire(c, 1061))
+    nouvelles = [m for m, _ in c.zendure.appels[len(lues):]]
+    assert nouvelles == ["Sys.GetStatus", "HEMS.GetLcnStatus", "Energy.GetLedger"]
+    # Batterie occupée : on s'arrête au premier délai dépassé
+    c2 = _coord_console({"Sys.GetStatus": zendure.ErreurZendure("délai")})
+    asyncio.run(lire(c2, 0))
+    assert [m for m, _ in c2.zendure.appels] == ["Sys.GetStatus"]
+
+
+def test_mode_local_n_envoie_le_rapport_de_securite_qu_en_local():
+    """Comme la console officielle : subEvent seulement pour passer en local."""
+    import asyncio
+    changer = coordinator.CoordinateurZendure.changer_mode_local
+    for local, rs, attendu in (
+        (False, None, {"runOffline": 0}),
+        (False, True, {"runOffline": 0}),
+        (True, None, {"runOffline": 1}),          # réglage actuel conservé
+        (True, True, {"runOffline": 1, "subEvent": 1}),
+        (True, False, {"runOffline": 1, "subEvent": 0}),
+    ):
+        c = _coord_console({})
+        asyncio.run(changer(c, local, rs))
+        assert c.zendure.appels == [("HEMS.SetLocal", attendu)], c.zendure.appels
+
+
+def test_message_d_une_reponse_acceptee_n_est_pas_une_erreur():
+    """Réponse réelle de HEMS.SetLocal sur une batterie hors groupe."""
+    lire = sys.modules["zlp.zendure"].interpreter_reponse_rpc
+    r = lire("HEMS.SetLocal", 200,
+             '{"message":"mode switch requested (not master, this device only)","code":200}')
+    assert r["code"] == 200
+
+
+def test_commande_directe_garde_le_voyant():
+    import asyncio
+    commande = coordinator.CoordinateurZendure.commande_directe
+    c = _coord_console({"Device.SetControl": {"success": True, "properties": {}}})
+    c.data = _donnees({**RAPPORT_REEL, "properties": {**RAPPORT_REEL["properties"],
+                                                      "lampSwitch": 0}})
+    asyncio.run(commande(c, {"acMode": 1, "inputLimit": 750}))
+    assert c.zendure.appels[-1] == (
+        "Device.SetControl", {"properties": {"acMode": 1, "inputLimit": 750, "lampSwitch": 0}})
+    c2 = _coord_console({"Device.SetControl": {"success": False, "code": 7}})
+    try:
+        asyncio.run(commande(c2, {"outputLimit": 100}))
+    except sys.modules["zlp.zendure"].ErreurZendure:
+        pass
+    else:
+        raise AssertionError("refus de Device.SetControl passé sous silence")
+    services = sys.modules["zlp.services"]
+    assert services.commande_depuis_appel({"ac_mode": "decharge", "output_limit": 300}) == {
+        "acMode": 2, "outputLimit": 300}
+    assert services.masquer_secrets({"server": "x", "password": "s3cret", "l": [{"psk": "k"}],
+                                     "vide": {"password": ""}}) == {
+        "server": "x", "password": "***", "l": [{"psk": "***"}], "vide": {"password": ""}}
 
 
 if __name__ == "__main__":

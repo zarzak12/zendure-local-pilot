@@ -1,4 +1,5 @@
-"""Services : consigne de puissance, plafonds, bornes SOC, écriture brute.
+"""Services : consigne de puissance, plafonds, bornes SOC, écriture brute,
+console locale de la batterie (mode local, commande directe, appel RPC).
 
 Ces services remplacent les scripts de la version YAML. Ils gardent les mêmes
 noms de champs, pour que les automatisations existantes se transposent sans
@@ -8,9 +9,11 @@ réécriture.
 from __future__ import annotations
 
 import logging
+import re
+from typing import Any
 
 import voluptuous as vol
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
@@ -18,6 +21,7 @@ from .calculs import echelle_soc
 from .const import DOMAIN, PLAFOND_DEFAUT, PLAFOND_MAX, VC_CHARGE_MAX, VC_DECHARGE_MAX
 from .coordinator import CoordinateurZendure, Donnees
 from .shelly import ErreurShelly
+from .zendure import ErreurZendure
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,6 +31,9 @@ SERVICE_SOC = "set_soc"
 SERVICE_ECRIRE = "write_properties"
 SERVICE_REDEPLOYER = "redeploy_script"
 SERVICE_RESET_SANTE = "reset_health"
+SERVICE_MODE_LOCAL = "set_local_mode"
+SERVICE_COMMANDE = "set_control"
+SERVICE_RPC = "call_rpc"
 
 _BASE = {vol.Optional("entry_id"): cv.string}
 
@@ -53,6 +60,51 @@ SCHEMA_ECRIRE = vol.Schema({
 })
 
 SCHEMA_RESET_SANTE = vol.Schema({**_BASE})
+
+SCHEMA_MODE_LOCAL = vol.Schema({
+    **_BASE,
+    vol.Required("mode"): vol.In(["cloud", "local"]),
+    vol.Optional("rapport_securite"): cv.boolean,
+})
+
+SCHEMA_COMMANDE = vol.Schema({
+    **_BASE,
+    vol.Optional("ac_mode"): vol.In(["charge", "decharge"]),
+    vol.Optional("input_limit"): vol.All(vol.Coerce(int), vol.Range(min=0, max=5000)),
+    vol.Optional("output_limit"): vol.All(vol.Coerce(int), vol.Range(min=0, max=5000)),
+})
+
+SCHEMA_RPC = vol.Schema({
+    **_BASE,
+    vol.Required("method"): cv.string,
+    vol.Optional("params"): dict,
+})
+
+# Clés masquées dans la réponse d'un appel RPC : HA.Mqtt.GetConfig renvoie
+# par exemple le mot de passe du broker en clair, et la réponse d'un service
+# finit dans les traces d'automatisation.
+_SECRETS = re.compile(r"password|passwd|secret|token|psk", re.IGNORECASE)
+
+
+def masquer_secrets(valeur: Any) -> Any:
+    if isinstance(valeur, dict):
+        return {k: ("***" if _SECRETS.search(str(k)) and v not in (None, "") else masquer_secrets(v))
+                for k, v in valeur.items()}
+    if isinstance(valeur, list):
+        return [masquer_secrets(v) for v in valeur]
+    return valeur
+
+
+def commande_depuis_appel(donnees: dict[str, Any]) -> dict[str, Any]:
+    """Champs du service set_control → propriétés de Device.SetControl."""
+    props: dict[str, Any] = {}
+    if "ac_mode" in donnees:
+        props["acMode"] = 1 if donnees["ac_mode"] == "charge" else 2
+    if "input_limit" in donnees:
+        props["inputLimit"] = int(donnees["input_limit"])
+    if "output_limit" in donnees:
+        props["outputLimit"] = int(donnees["output_limit"])
+    return props
 
 SCHEMA_REDEPLOYER = vol.Schema({
     **_BASE,
@@ -202,11 +254,53 @@ def enregistrer_services(hass: HomeAssistant) -> None:
     hass.services.async_register(
         DOMAIN, SERVICE_RESET_SANTE, reset_sante, schema=SCHEMA_RESET_SANTE)
 
+    # ---- Console locale de la batterie (POST /rpc) ----
+
+    async def mode_local(appel: ServiceCall) -> None:
+        coord = _coordinateur(hass, appel)
+        local = appel.data["mode"] == "local"
+        try:
+            await coord.changer_mode_local(local, appel.data.get("rapport_securite"))
+        except ErreurZendure as err:
+            raise HomeAssistantError(f"Changement de mode impossible : {err}") from err
+        _LOGGER.warning("batterie : mode %s demandé", "local" if local else "cloud")
+
+    async def commande(appel: ServiceCall) -> ServiceResponse:
+        coord = _coordinateur(hass, appel)
+        props = commande_depuis_appel(appel.data)
+        if not props:
+            raise HomeAssistantError(
+                "Indique au moins ac_mode, input_limit ou output_limit.")
+        try:
+            reponse = await coord.commande_directe(props)
+        except ErreurZendure as err:
+            raise HomeAssistantError(str(err)) from err
+        return masquer_secrets(reponse)
+
+    async def appel_rpc(appel: ServiceCall) -> ServiceResponse:
+        coord = _coordinateur(hass, appel)
+        try:
+            reponse = await coord.console_appeler(
+                appel.data["method"], appel.data.get("params"))
+        except ErreurZendure as err:
+            raise HomeAssistantError(str(err)) from err
+        return masquer_secrets(reponse)
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_MODE_LOCAL, mode_local, schema=SCHEMA_MODE_LOCAL)
+    hass.services.async_register(
+        DOMAIN, SERVICE_COMMANDE, commande, schema=SCHEMA_COMMANDE,
+        supports_response=SupportsResponse.OPTIONAL)
+    hass.services.async_register(
+        DOMAIN, SERVICE_RPC, appel_rpc, schema=SCHEMA_RPC,
+        supports_response=SupportsResponse.OPTIONAL)
+
 
 def retirer_services(hass: HomeAssistant) -> None:
     """Retire les services quand plus aucune installation ne subsiste."""
     if hass.data.get(DOMAIN):
         return
     for service in (SERVICE_PUISSANCE, SERVICE_PLAFONDS, SERVICE_SOC,
-                    SERVICE_ECRIRE, SERVICE_REDEPLOYER, SERVICE_RESET_SANTE):
+                    SERVICE_ECRIRE, SERVICE_REDEPLOYER, SERVICE_RESET_SANTE,
+                    SERVICE_MODE_LOCAL, SERVICE_COMMANDE, SERVICE_RPC):
         hass.services.async_remove(DOMAIN, service)

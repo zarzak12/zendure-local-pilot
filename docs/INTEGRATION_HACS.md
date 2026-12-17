@@ -230,6 +230,18 @@ ne compte que les **changements de sens du relais** charge ↔ décharge
 (`acMode`) : c'est lui qui renseigne sur l'usure du relais.
 | Calibration | `calibration`, `derniere_calibration`, `jours_depuis_calibration` |
 
+Sur les batteries dont le module réseau est en firmware 3.x, l'intégration lit
+aussi la **console locale** de la batterie (`POST /rpc`), une fois par
+minute :
+
+| Famille | Entités |
+|---|---|
+| Compteurs tenus par la batterie | `compteur_charge_reseau`, `compteur_sortie_maison`, `compteur_pv`, `compteur_sortie_secours` (kWh, pour le tableau Énergie) |
+| Qui pilote ? | `hems` (état, planning et compteur en attributs), `hems_actif`, `mode_local`, `esclave_powerhub` |
+| Diagnostic | `firmware` (versions des modules), `batterie_demarrage` |
+
+Sur un firmware plus ancien, ces entités restent indisponibles.
+
 La santé est estimée comme dans la version YAML : énergie DC échangée
 rapportée à au moins 25 points de SOC, filtre de plausibilité (40 à 130 % du
 nominal), lissage 70/30. Voir le [README](../README.md#état-de-santé-des-batteries).
@@ -247,7 +259,7 @@ tout le monde, et aux installations venues du YAML de garder leur historique.
 | `select` | Mode de régulation, injection PV, mode secours, pince lue |
 | `number` | Bornes SOC, plafonds onduleur, marges de charge et de décharge, consigne manuelle, délai de veille, réglages fins |
 | `switch` | Régulation (démarre ou arrête le script du Shelly) ; *Afficher l'aide* et *Afficher le PV* (préférences du tableau de bord) |
-| `binary_sensor` | Script en marche, veille, erreur, liaison batterie, réseau connecté, zéro soutirage |
+| `binary_sensor` | Script en marche, veille, erreur, liaison batterie, réseau connecté, zéro soutirage, HEMS actif, mode local, esclave du PowerHub |
 
 Les réglages fins de la régulation (gain, zone morte, hystérésis, délai et
 seuil de bascule, lissage…) sont rangés dans la catégorie *Configuration* de
@@ -264,6 +276,14 @@ tu sais ce que tu fais.
 | `zendure_local_pilot.write_properties` | Écriture brute de propriétés zenSDK |
 | `zendure_local_pilot.redeploy_script` | Redéploiement du script du Shelly, sans troncature ; sans chemin, pousse le script embarqué |
 | `zendure_local_pilot.reset_health` | Réinitialise l'estimation de santé des packs |
+| `zendure_local_pilot.set_local_mode` | Mode `cloud` ou `local` de la batterie, qui redémarre pour l'appliquer |
+| `zendure_local_pilot.set_control` | Sens et limites de puissance par la console, refus explicite si le PowerHub tient la batterie |
+| `zendure_local_pilot.call_rpc` | Appel brut à la console locale, avec sa réponse |
+
+Les trois derniers passent par la console locale de la batterie (firmware
+3.x du module réseau). Attention : `call_rpc` permet aussi d'appeler des
+méthodes qui redémarrent la batterie (`Wifi.SetConfig`, `Mqtt.SetConfig`,
+`HA.Mqtt.SetConfig`).
 
 ## Deux comportements à connaître
 

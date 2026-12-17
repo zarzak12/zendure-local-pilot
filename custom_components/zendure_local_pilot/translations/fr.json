@@ -174,6 +174,64 @@
           "description": "À préciser seulement si plusieurs batteries sont configurées."
         }
       }
+    },
+    "set_local_mode": {
+      "name": "Mode local ou cloud de la batterie",
+      "description": "Bascule la batterie en mode local (sans le cloud Zendure) ou la ramène au cloud, par sa console locale (HEMS.SetLocal). Pour appliquer un nouveau mode, la batterie redémarre ; maître d'un groupe HEMS, elle entraîne tout le groupe (d'après le code de la console, pas encore vérifié). Renvoyer le mode déjà en place ne fait rien. En mode local, l'application Zendure ne la pilote plus à distance.",
+      "fields": {
+        "mode": {
+          "name": "Mode",
+          "description": "cloud ou local."
+        },
+        "rapport_securite": {
+          "name": "Rapport de sécurité",
+          "description": "Mode local seulement : continuer d'envoyer les codes d'erreur au cloud Zendure. Sans réponse, le réglage actuel est conservé."
+        },
+        "entry_id": {
+          "name": "Installation",
+          "description": "À préciser seulement si plusieurs batteries sont configurées."
+        }
+      }
+    },
+    "set_control": {
+      "name": "Commande directe",
+      "description": "Écrit le sens et les limites de puissance par la console locale (Device.SetControl), comme son panneau Debug Control. Contrairement à set_power, un PowerHub maître du RS485 provoque un refus explicite au lieu d'une consigne effacée en silence. Le voyant de la batterie garde son état. Le HEMS, s'il tourne, réécrit ces valeurs.",
+      "fields": {
+        "ac_mode": {
+          "name": "Sens",
+          "description": "charge ou decharge. Absent : inchangé."
+        },
+        "input_limit": {
+          "name": "Limite de charge",
+          "description": "En watts. Absente : inchangée."
+        },
+        "output_limit": {
+          "name": "Limite de sortie",
+          "description": "En watts. Absente : inchangée."
+        },
+        "entry_id": {
+          "name": "Installation",
+          "description": "À préciser seulement si plusieurs batteries sont configurées."
+        }
+      }
+    },
+    "call_rpc": {
+      "name": "Appel à la console locale",
+      "description": "Appelle n'importe quelle méthode de la console locale de la batterie (POST /rpc) et renvoie sa réponse, mots de passe masqués. Porte de sortie pour les méthodes que l'intégration n'exploite pas encore. Attention : d'après le code de la console, Wifi.SetConfig, Mqtt.SetConfig, HA.Mqtt.SetConfig et HEMS.SetLocal (pour un nouveau mode) redémarrent la batterie.",
+      "fields": {
+        "method": {
+          "name": "Méthode",
+          "description": "Par exemple HEMS.GetLcnStatus ou Energy.ExportJson."
+        },
+        "params": {
+          "name": "Paramètres",
+          "description": "Facultatif : objet transmis tel quel dans « params »."
+        },
+        "entry_id": {
+          "name": "Installation",
+          "description": "À préciser seulement si plusieurs batteries sont configurées."
+        }
+      }
     }
   }
 }

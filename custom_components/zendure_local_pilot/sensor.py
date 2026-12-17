@@ -145,6 +145,143 @@ def _diag_script(suffixe: str, nom: str, champ: str, unite: str | None,
     )
 
 
+# ---- Console locale (POST /rpc) ----
+
+def compteur_console(d: Donnees, *canaux: str) -> float | None:
+    """Somme de compteurs d'Energy.GetLedger, en kWh.
+
+    La batterie tient ces cumuls elle-même, sur toute sa durée de vie, en
+    watts-minutes (chaînes de caractères : ils dépassent 2^32 en W·ms). Plus
+    justes que notre intégration de la puissance toutes les 5 s, et sans trou
+    quand Home Assistant est arrêté.
+    """
+    registre = d.rpc("Energy.GetLedger")
+    if not registre.get("ready"):
+        return None
+    par_nom = {c.get("name"): c for c in registre.get("channels") or [] if isinstance(c, dict)}
+    if not any(nom in par_nom for nom in canaux):
+        return None
+    total = 0
+    for nom in canaux:
+        try:
+            total += int((par_nom.get(nom) or {}).get("wattMinutes") or 0)
+        except (TypeError, ValueError):
+            return None
+    return round(total / 60000, 3)
+
+
+def _compteur(suffixe: str, nom: str, *canaux: str) -> DescriptionCapteur:
+    return DescriptionCapteur(
+        key=suffixe, name=nom,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        valeur=lambda d: compteur_console(d, *canaux),
+        present=lambda d: compteur_console(d, *canaux) is not None,
+    )
+
+
+# hems_sys_state_t : l'indice EST la valeur (le 4 est une valeur retirée que
+# le firmware synthétise encore), d'après le code de la console officielle.
+ETATS_HEMS = {
+    0: "Hors HEMS",
+    1: "Piloté par le cloud",
+    2: "Esclave, sans pilotage",
+    3: "Maître, compteur (surplus)",
+    4: "Maître, compteur (charge seule)",
+    5: "Maître, planning (charge)",
+    6: "Maître, planning (décharge)",
+}
+
+COMPTEURS_HEMS = {
+    1: "Prise Zendure", 9: "Zendure 3CT", 12: "Shelly (CT2)", 13: "Shelly (CT1)",
+    20: "everHome", 25: "Zendure Reader", 32: "HomeWizard P1",
+}
+
+ACTIONS_PLANNING = {0: "veille", 1: "charge", 2: "décharge", 3: "charge seule"}
+
+
+def etat_hems(d: Donnees) -> str | None:
+    statut = d.rpc("HEMS.GetLcnStatus")
+    if "sysState" not in statut:
+        return None
+    try:
+        n = int(statut["sysState"])
+    except (TypeError, ValueError):
+        return None
+    return ETATS_HEMS.get(n, f"Inconnu ({n})")
+
+
+def attributs_hems(d: Donnees) -> dict[str, Any]:
+    statut, topo = d.rpc("HEMS.GetLcnStatus"), d.rpc("HEMS.GetLcnTopology")
+    taches = []
+    for t in topo.get("tasks") or []:
+        if not isinstance(t, dict):
+            continue
+        try:
+            debut = datetime.fromtimestamp(int(t.get("startTs")), timezone.utc)
+            fin = debut + timedelta(seconds=int(t.get("duration") or 0))
+        except (TypeError, ValueError, OSError):
+            continue
+        taches.append({
+            "debut": debut.isoformat(), "fin": fin.isoformat(),
+            "action": ACTIONS_PLANNING.get(t.get("actionMode"), t.get("actionMode")),
+            "puissance": t.get("actionValue"), "soc_limite": t.get("socLimit"),
+            "repete": bool(t.get("isRepeat")),
+        })
+    try:
+        marque = int(topo.get("brand") or 0)
+    except (TypeError, ValueError):
+        marque = 0
+    return {
+        "en_marche": statut.get("running"),
+        "role": statut.get("role") or topo.get("role"),
+        "pilotage_local": statut.get("lcnState"),
+        "pilotage_cloud": statut.get("cloudCtrl"),
+        "powerhub": statut.get("hubPresent"),
+        "appareils_en_ligne": topo.get("onlineCount"),
+        "appareils": topo.get("energyCount"),
+        "compteur": COMPTEURS_HEMS.get(marque) if marque else None,
+        "compteur_puissance": topo.get("totalPower") if marque else None,
+        "planning": taches,
+    }
+
+
+def version_module(n: Any) -> str | None:
+    """Version 16 bits → « x.y.z » (4 bits, 4 bits, 8 bits). 0 et 0xFFFF
+    désignent un module absent : la batterie déclare tous les BMS possibles."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0 or n == 0xFFFF:
+        return None
+    return f"{(n >> 12) & 0xF}.{(n >> 8) & 0xF}.{n & 0xFF}"
+
+
+def versions_modules(d: Donnees) -> dict[str, str]:
+    versions = {}
+    for m in d.rpc("Device.GetVer").get("modules") or []:
+        if isinstance(m, dict) and (v := version_module(m.get("version"))):
+            versions[str(m.get("module"))] = v
+    return versions
+
+
+def demarrage_batterie(d: Donnees) -> datetime | None:
+    """Dernier démarrage de la batterie, d'après l'uptime de Sys.GetStatus.
+
+    Arrondi à la minute : recalculé à chaque lecture, il bougerait sinon de
+    quelques secondes à chaque fois. Utile pour vérifier qu'un redémarrage
+    demandé a bien eu lieu, ou pour repérer une mise à jour de firmware.
+    """
+    uptime = d.rpc("Sys.GetStatus").get("uptimeS")
+    lu_a = d.console_lue_a.get("Sys.GetStatus")
+    if not isinstance(uptime, (int, float)) or lu_a is None:
+        return None
+    instant = datetime.fromtimestamp(lu_a - uptime, timezone.utc)
+    return instant.replace(second=0, microsecond=0)
+
+
 def _energie_requise(d: Donnees) -> float:
     return round(
         max(_i(d.proprietes, "socSet") / echelle_soc(d.proprietes)
@@ -466,6 +603,33 @@ CAPTEURS: tuple[DescriptionCapteur, ...] = (
         valeur=lambda d: ((d.shelly.get("wifi") or {}).get("rssi")),
         present=lambda d: isinstance((d.shelly.get("wifi") or {}).get("rssi"), (int, float)),
         shelly=True,
+    ),
+    # ---- Console locale de la batterie (firmware du module réseau 3.x) ----
+    _compteur("compteur_charge_reseau", "compteur charge réseau", "gridInput"),
+    _compteur("compteur_sortie_maison", "compteur sortie maison", "outputHome"),
+    _compteur("compteur_pv", "compteur PV", "solar1", "solar2"),
+    _compteur("compteur_sortie_secours", "compteur sortie secours",
+              "offgridOutput", "offgrid2Output"),
+    DescriptionCapteur(
+        key="hems", name="HEMS", icon="mdi:home-lightning-bolt",
+        valeur=etat_hems,
+        present=lambda d: etat_hems(d) is not None,
+        attributs=attributs_hems,
+    ),
+    DescriptionCapteur(
+        key="firmware", name="firmware", icon="mdi:chip",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        # Le module réseau (ESP32) porte la console : c'est sa version qui
+        # dit ce que la batterie sait faire en local. Les autres en attributs.
+        valeur=lambda d: versions_modules(d).get("ESP32"),
+        present=lambda d: "ESP32" in versions_modules(d),
+        attributs=versions_modules,
+    ),
+    DescriptionCapteur(
+        key="batterie_demarrage", name="batterie démarrage", icon="mdi:restart",
+        device_class=SensorDeviceClass.TIMESTAMP, entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=demarrage_batterie,
+        present=lambda d: demarrage_batterie(d) is not None,
     ),
     # ---- Santé des packs ----
     DescriptionCapteur(
