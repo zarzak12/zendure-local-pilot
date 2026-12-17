@@ -158,6 +158,16 @@
         }
       }
     },
+    "restart_battery": {
+      "name": "Restart the battery",
+      "description": "Restarts the battery by writing back its current Home Assistant MQTT settings unchanged (the firmware has no restart command, but this one always restarts it). The battery is unreachable for about 10 seconds. Needed after leaving PowerHub control (slaveAddr set to 0).",
+      "fields": {
+        "entry_id": {
+          "name": "Device",
+          "description": "Only needed when several batteries are configured."
+        }
+      }
+    },
     "reset_health": {
       "name": "Reset the health estimate",
       "description": "Clears the measured pack capacities and their reference points. The measurement restarts on the next cycle of at least 25 SOC points.",

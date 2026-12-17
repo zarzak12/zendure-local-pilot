@@ -97,7 +97,8 @@ def _prepare_doublures():
 
     _module("homeassistant.components.button",
             ButtonEntity=type("ButtonEntity", (), {}),
-            ButtonEntityDescription=_ButtonDescription)
+            ButtonEntityDescription=_ButtonDescription,
+            ButtonDeviceClass=types.SimpleNamespace(RESTART="restart"))
     _module("homeassistant.components.update",
             UpdateEntity=type("UpdateEntity", (), {}),
             UpdateEntityFeature=types.SimpleNamespace(INSTALL=1, PROGRESS=4))
@@ -1208,6 +1209,47 @@ def test_mode_local_n_envoie_le_rapport_de_securite_qu_en_local():
         c = _coord_console({})
         asyncio.run(changer(c, local, rs))
         assert c.zendure.appels == [("HEMS.SetLocal", attendu)], c.zendure.appels
+
+
+def test_redemarrage_reecrit_la_config_mqtt_ha_a_l_identique():
+    """Redémarrage constaté le 17/12/2026 en renvoyant cette configuration."""
+    import asyncio
+    erreur = sys.modules["zlp.zendure"].ErreurZendure
+    config = coordinator.config_ha_mqtt_a_renvoyer
+    lue = {"result": True, "code": 200, "data": {
+        "enable": True, "server": "mqtt://10.0.0.62:1883", "username": "u", "password": "p"}}
+    attendu = {"enable": True, "protocol": "mqtt", "server": "10.0.0.62", "port": 1883,
+               "username": "u", "password": "p"}
+    assert config(lue) == attendu
+    # Désactivé, sans identifiants, mqtts sans port explicite
+    assert config({"data": {"enable": False, "server": "mqtts://broker.lan"}}) == {
+        "enable": False, "protocol": "mqtts", "server": "broker.lan", "port": 8883}
+    # Refus plutôt que d'abîmer la configuration
+    for donnees in ({"enable": False, "server": ""},
+                    {"server": "mqtt://h:1883", "username": "u", "password": ""},
+                    {"server": "mqtt://h:1883", "username": "u", "password": "***"}):
+        try:
+            config({"data": donnees})
+        except erreur:
+            continue
+        raise AssertionError(f"{donnees} : refus attendu")
+
+    redemarrer = coordinator.CoordinateurZendure.redemarrer_batterie
+    c = _coord_console({"HA.Mqtt.GetConfig": lue,
+                        "HA.Mqtt.SetConfig": {"success": True, "code": 200}})
+    c._console_echeances = {"Sys.GetStatus": 9999}
+    asyncio.run(redemarrer(c))
+    assert c.zendure.appels == [("HA.Mqtt.GetConfig", None),
+                                ("HA.Mqtt.SetConfig", {"config": attendu})]
+    assert c._console_echeances == {}
+    c2 = _coord_console({"HA.Mqtt.GetConfig": lue,
+                         "HA.Mqtt.SetConfig": {"success": False, "code": 500}})
+    try:
+        asyncio.run(redemarrer(c2))
+    except erreur:
+        pass
+    else:
+        raise AssertionError("refus de HA.Mqtt.SetConfig passé sous silence")
 
 
 def test_message_d_une_reponse_acceptee_n_est_pas_une_erreur():

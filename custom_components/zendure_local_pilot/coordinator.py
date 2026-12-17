@@ -499,6 +499,24 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         # La console répondra mal pendant le redémarrage : on la relira après.
         self._console_echeances.clear()
 
+    async def redemarrer_batterie(self) -> None:
+        """Redémarre la batterie en réécrivant à l'identique sa config MQTT HA.
+
+        Le firmware n'a pas de commande de redémarrage, mais HA.Mqtt.SetConfig
+        redémarre la batterie à chaque appel, même sans changement : constaté
+        le 17/12/2026 (coupure une seconde après, de nouveau joignable 10 s
+        plus tard, configuration relue identique). La config est relue juste
+        avant ; le mot de passe du broker ne quitte jamais la mémoire.
+        """
+        lue = await self.zendure.rpc("HA.Mqtt.GetConfig")
+        config = config_ha_mqtt_a_renvoyer(lue)
+        reponse = await self.zendure.rpc("HA.Mqtt.SetConfig", {"config": config})
+        if reponse.get("success") is False:
+            raise ErreurZendure(f"HA.Mqtt.SetConfig refusé (code {reponse.get('code')})")
+        _LOGGER.warning("batterie : redémarrage demandé")
+        # La console ne répondra pas pendant le redémarrage : on la relira après.
+        self._console_echeances.clear()
+
     async def commande_directe(self, proprietes: dict[str, Any]) -> dict[str, Any]:
         """Device.SetControl : écrit des propriétés par la console.
 
@@ -533,6 +551,55 @@ def identite_a_retenir(connue: dict[str, str], donnees: Donnees) -> dict[str, st
         return None
     nouvelle = {"sn": donnees.sn, "produit": donnees.produit or connue.get("produit", "")}
     return None if nouvelle == connue else nouvelle
+
+
+_SERVEUR_MQTT = re.compile(r"^(mqtts?)://(\[[^\]]+\]|[^:/]+)(?::([0-9]+))?", re.IGNORECASE)
+
+
+def config_ha_mqtt_a_renvoyer(lue: dict[str, Any]) -> dict[str, Any]:
+    """Config MQTT HA à renvoyer telle quelle, d'après HA.Mqtt.GetConfig.
+
+    Reproduit parseHaConfig puis haConfig de la console officielle : la
+    lecture donne « server »: "mqtt://hôte:port", l'écriture attend protocol,
+    server (l'hôte seul) et port séparés. Refuse plutôt que de risquer
+    d'abîmer la configuration : broker absent, ou mot de passe non relu
+    alors qu'un utilisateur est défini (l'écriture l'effacerait peut-être).
+    """
+    c = lue.get("data") if isinstance(lue.get("data"), dict) else lue
+    brut = str(c.get("server") or "")
+    protocole = "mqtts" if c.get("protocol") == "mqtts" else "mqtt"
+    hote = str(c.get("host") or "")
+    port = str(c.get("port") or "")
+    trouve = _SERVEUR_MQTT.match(brut)
+    if not hote and trouve:
+        protocole = trouve.group(1).lower()
+        hote = trouve.group(2)
+        port = trouve.group(3) or port
+    elif not hote:
+        hote = brut
+    if not hote:
+        raise ErreurZendure(
+            "MQTT vers Home Assistant non configuré sur la batterie : "
+            "impossible de la redémarrer par ce moyen")
+    config: dict[str, Any] = {
+        "enable": bool(c.get("enable")),
+        "protocol": protocole,
+        "server": hote,
+        "port": int(port) if port else (8883 if protocole == "mqtts" else 1883),
+    }
+    utilisateur = str(c.get("username") or "").strip()
+    mot_de_passe = str(c.get("password") or "")
+    # Un firmware qui masquerait le mot de passe (« *** ») le ferait écraser.
+    masque = bool(mot_de_passe) and set(mot_de_passe) <= {"*", "•"}
+    if masque or (utilisateur and not mot_de_passe):
+        raise ErreurZendure(
+            "mot de passe MQTT non relu : redémarrage refusé pour ne pas "
+            "effacer la configuration MQTT de la batterie")
+    if utilisateur:
+        config["username"] = utilisateur
+    if mot_de_passe:
+        config["password"] = mot_de_passe
+    return config
 
 
 def version_du_script(code: str) -> str | None:

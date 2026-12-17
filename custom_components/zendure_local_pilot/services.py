@@ -33,6 +33,7 @@ SERVICE_RESET_SANTE = "reset_health"
 SERVICE_MODE_LOCAL = "set_local_mode"
 SERVICE_COMMANDE = "set_control"
 SERVICE_RPC = "call_rpc"
+SERVICE_REDEMARRER = "restart_battery"
 
 _BASE = {vol.Optional("entry_id"): cv.string}
 
@@ -270,6 +271,14 @@ def enregistrer_services(hass: HomeAssistant) -> None:
             raise HomeAssistantError(str(err)) from err
         return masquer_secrets(reponse)
 
+    async def redemarrer(appel: ServiceCall) -> None:
+        try:
+            await _coordinateur(hass, appel).redemarrer_batterie()
+        except ErreurZendure as err:
+            raise HomeAssistantError(f"Redémarrage impossible : {err}") from err
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_REDEMARRER, redemarrer, schema=SCHEMA_RESET_SANTE)
     hass.services.async_register(
         DOMAIN, SERVICE_MODE_LOCAL, mode_local, schema=SCHEMA_MODE_LOCAL)
     hass.services.async_register(
@@ -286,5 +295,6 @@ def retirer_services(hass: HomeAssistant) -> None:
         return
     for service in (SERVICE_PUISSANCE, SERVICE_PLAFONDS, SERVICE_SOC,
                     SERVICE_ECRIRE, SERVICE_REDEPLOYER, SERVICE_RESET_SANTE,
-                    SERVICE_MODE_LOCAL, SERVICE_COMMANDE, SERVICE_RPC):
+                    SERVICE_MODE_LOCAL, SERVICE_COMMANDE, SERVICE_RPC,
+                    SERVICE_REDEMARRER):
         hass.services.async_remove(DOMAIN, service)

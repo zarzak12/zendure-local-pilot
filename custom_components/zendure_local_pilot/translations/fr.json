@@ -158,6 +158,16 @@
         }
       }
     },
+    "restart_battery": {
+      "name": "Redémarrer la batterie",
+      "description": "Redémarre la batterie en réécrivant à l'identique sa configuration MQTT vers Home Assistant (le firmware n'a pas de commande de redémarrage, mais celle-ci redémarre toujours la batterie). La batterie est injoignable une dizaine de secondes. Nécessaire après une sortie du contrôle du PowerHub (slaveAddr remis à 0).",
+      "fields": {
+        "entry_id": {
+          "name": "Installation",
+          "description": "À préciser seulement si plusieurs batteries sont configurées."
+        }
+      }
+    },
     "reset_health": {
       "name": "Réinitialiser l'estimation de santé",
       "description": "Efface les capacités mesurées des packs et leurs repères. La mesure repart au prochain cycle d'au moins 25 points de SOC.",

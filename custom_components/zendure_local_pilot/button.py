@@ -1,11 +1,15 @@
-"""Boutons d'action sur le script de régulation du Shelly."""
+"""Boutons d'action : script de régulation du Shelly, redémarrage de la batterie."""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
+from homeassistant.components.button import (
+    ButtonDeviceClass,
+    ButtonEntity,
+    ButtonEntityDescription,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
@@ -14,8 +18,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .coordinator import CoordinateurZendure
-from .entity import EntiteShelly
+from .entity import EntiteShelly, EntiteZendure
 from .shelly import ErreurShelly
+from .zendure import ErreurZendure
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -49,7 +54,8 @@ async def async_setup_entry(
     ajouter: AddEntitiesCallback,
 ) -> None:
     coordinateur: CoordinateurZendure = hass.data[DOMAIN][entree.entry_id]
-    ajouter(BoutonScript(coordinateur, d) for d in BOUTONS)
+    ajouter([*(BoutonScript(coordinateur, d) for d in BOUTONS),
+             BoutonRedemarrage(coordinateur)])
 
 
 class BoutonScript(EntiteShelly, ButtonEntity):
@@ -70,3 +76,33 @@ class BoutonScript(EntiteShelly, ButtonEntity):
             await self.entity_description.action(self.coordinator)
         except ErreurShelly as err:
             raise HomeAssistantError(f"{self.entity_description.name} : {err}") from err
+
+
+CLE_REDEMARRAGE = "redemarrer_batterie"
+
+
+class BoutonRedemarrage(EntiteZendure, ButtonEntity):
+    """Redémarre la batterie (réécriture à l'identique de sa config MQTT HA).
+
+    La batterie est injoignable une dizaine de secondes. Utile après un
+    passage sous le PowerHub (slaveAddr remis à 0), qui exige un redémarrage.
+    """
+
+    _attr_name = "Redémarrer la batterie"
+    _attr_device_class = ButtonDeviceClass.RESTART
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinateur: CoordinateurZendure) -> None:
+        super().__init__(coordinateur, CLE_REDEMARRAGE, domaine="button")
+
+    @property
+    def available(self) -> bool:
+        # Il faut la console de la batterie, et la partie MQTT HA de celle-ci.
+        return (super().available
+                and bool(self.coordinator.data.rpc("HA.Mqtt.GetStatus")))
+
+    async def async_press(self) -> None:
+        try:
+            await self.coordinator.redemarrer_batterie()
+        except ErreurZendure as err:
+            raise HomeAssistantError(f"Redémarrage de la batterie : {err}") from err

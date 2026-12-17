@@ -239,11 +239,20 @@ minute :
 | Compteurs tenus par la batterie | `compteur_charge_reseau`, `compteur_sortie_maison`, `compteur_pv`, `compteur_sortie_secours` (kWh, pour le tableau Énergie) |
 | Qui pilote ? | `hems` (état, planning et compteur en attributs), `hems_actif`, `mode_local`, `esclave_powerhub` |
 | Diagnostic | `firmware` (versions des modules), `batterie_demarrage`, `connexion_reseau` (Ethernet ou Wi-Fi), `memoire_libre`, `cloud_zendure`, `mqtt_ha`, `mise_a_jour_batterie` |
-| Configuration | `select.…_mode_connexion` (cloud ou local), `switch.…_rapport_securite` (mode local seulement) |
+| Configuration | `select.…_mode_connexion` (cloud ou local), `switch.…_rapport_securite` (mode local seulement), `button.…_redemarrer_batterie` |
 
 Changer le mode de connexion ou le rapport de sécurité **redémarre la
 batterie** (environ une minute). En mode local, l'application Zendure ne la
 pilote plus à distance.
+
+**Redémarrer la batterie** : le firmware n'a pas de commande de redémarrage.
+Le bouton relit la configuration MQTT vers Home Assistant de la batterie et la
+lui renvoie sans rien changer, ce qui la fait toujours redémarrer. Elle est
+injoignable une dizaine de secondes. Le bouton
+refuse d'agir si cette configuration ne peut pas être relue en entier, pour ne
+pas l'abîmer. Utile notamment pour sortir la batterie du contrôle du PowerHub,
+qui exige un redémarrage après la remise de `slaveAddr` à 0 (ce cas précis n'a
+pas encore été essayé avec ce bouton).
 
 Sur un firmware plus ancien, ces entités restent indisponibles. Tout est
 regroupé dans la section **Batterie (console locale)** de la vue Réglages du
@@ -287,8 +296,9 @@ tu sais ce que tu fais.
 | `zendure_local_pilot.set_local_mode` | Mode `cloud` ou `local` de la batterie, qui redémarre pour l'appliquer |
 | `zendure_local_pilot.set_control` | Sens et limites de puissance par la console, refus explicite si le PowerHub tient la batterie |
 | `zendure_local_pilot.call_rpc` | Appel brut à la console locale, avec sa réponse |
+| `zendure_local_pilot.restart_battery` | Redémarre la batterie, comme le bouton *Redémarrer la batterie* |
 
-Les trois derniers passent par la console locale de la batterie (firmware
+Les quatre derniers passent par la console locale de la batterie (firmware
 3.x du module réseau). Attention : `call_rpc` permet aussi d'appeler des
 méthodes qui redémarrent la batterie (`Wifi.SetConfig`, `Mqtt.SetConfig`,
 `HA.Mqtt.SetConfig`).

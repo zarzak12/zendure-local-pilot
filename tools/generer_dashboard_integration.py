@@ -233,7 +233,8 @@ TEXTES = [
               de la batterie (firmware 3.x), une fois par minute. Changer le
               **mode de connexion** ou le **rapport de sécurité** redémarre la
               batterie (environ une minute). En mode **local**, l'application
-              Zendure ne la pilote plus à distance. Les **compteurs** sont tenus
+              Zendure ne la pilote plus à distance. **Redémarrer la batterie**
+              la rend injoignable une dizaine de secondes. Les **compteurs** sont tenus
               par la batterie elle-même, depuis sa mise en service.
             visibility: *vis_help2
           - type: entities
@@ -247,6 +248,8 @@ TEXTES = [
                 name: Mode de connexion
               - entity: switch.{P}_rapport_securite
                 name: Rapport de sécurité
+              - entity: button.{P}_redemarrer_batterie
+                name: Redémarrer la batterie
               - entity: binary_sensor.{P}_cloud_zendure
                 name: Cloud Zendure
               - entity: binary_sensor.{P}_mqtt_ha
