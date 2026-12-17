@@ -160,7 +160,7 @@
     },
     "restart_battery": {
       "name": "Restart the battery",
-      "description": "Restarts the battery by writing back its current Home Assistant MQTT settings unchanged (the firmware has no restart command, but this one always restarts it). The battery is unreachable for about 10 seconds. Needed after leaving PowerHub control (slaveAddr set to 0).",
+      "description": "Restarts the battery by writing back its current Home Assistant MQTT settings unchanged (the firmware has no restart command, but this one always restarts it). The battery is unreachable for about 10 seconds. Only the network module restarts: this is not enough to leave PowerHub control (slaveAddr set to 0), which needs a restart from the Zendure app.",
       "fields": {
         "entry_id": {
           "name": "Device",

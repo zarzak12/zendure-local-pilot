@@ -507,6 +507,10 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         le 17/12/2026 (coupure une seconde après, de nouveau joignable 10 s
         plus tard, configuration relue identique). La config est relue juste
         avant ; le mot de passe du broker ne quitte jamais la mémoire.
+
+        Seul le module réseau redémarre : ça ne suffit pas pour sortir du
+        contrôle du PowerHub (vérifié le 17/12/2026), il faut alors
+        redémarrer depuis l'application Zendure.
         """
         lue = await self.zendure.rpc("HA.Mqtt.GetConfig")
         config = config_ha_mqtt_a_renvoyer(lue)

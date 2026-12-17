@@ -6,6 +6,7 @@ interrupteur visible plutôt qu'un passage par l'interface du Shelly.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
@@ -18,7 +19,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
 from .coordinator import CoordinateurZendure
-from .entity import EntiteShelly, EntiteZendure
+from .entity import DELAI_APPLICATION, EntiteShelly, EntiteZendure, valeur_attendue
 from .zendure import ErreurZendure
 
 # Préférences d'affichage du tableau de bord (ex-input_boolean de la version
@@ -127,6 +128,8 @@ class InterrupteurRapportSecurite(EntiteZendure, SwitchEntity):
 
     def __init__(self, coordinateur: CoordinateurZendure) -> None:
         super().__init__(coordinateur, "rapport_securite", domaine="switch")
+        # Réglage envoyé, pas encore confirmé par la batterie (redémarrage).
+        self._attendu: tuple[bool, float] | None = None
 
     @property
     def available(self) -> bool:
@@ -137,13 +140,17 @@ class InterrupteurRapportSecurite(EntiteZendure, SwitchEntity):
     def is_on(self) -> bool | None:
         if self.coordinator.data is None:
             return None
-        valeur = self.coordinator.data.rpc("Sys.GetStatus").get("safetyReport")
-        return bool(valeur) if valeur is not None else None
+        brut = self.coordinator.data.rpc("Sys.GetStatus").get("safetyReport")
+        lue = bool(brut) if brut is not None else None
+        valeur, self._attendu = valeur_attendue(lue, self._attendu, time.monotonic())
+        return valeur
 
     async def _ecrire(self, actif: bool) -> None:
+        self._attendu = (actif, time.monotonic() + DELAI_APPLICATION)
         try:
             await self.coordinator.changer_mode_local(True, actif)
         except ErreurZendure as err:
+            self._attendu = None
             raise HomeAssistantError(f"Rapport de sécurité : {err}") from err
         await self.coordinator.async_request_refresh()
 

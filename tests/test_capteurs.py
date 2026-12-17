@@ -1067,6 +1067,36 @@ def test_hems_maitre_avec_planning():
     assert _valeur("hems", _avec_console(console)) == "Inconnu (42)"
 
 
+def test_reglage_affiche_jusqu_a_confirmation_par_la_batterie():
+    """Rapport de sécurité coupé depuis HA le 17/12/2026 : l'interrupteur
+    revenait à ON, la relecture faite avant le redémarrage rendant l'ancienne
+    valeur."""
+    attendre = sys.modules["zlp.entity"].valeur_attendue
+    delai = sys.modules["zlp.entity"].DELAI_APPLICATION
+    attendu = (False, 1000 + delai)
+    # Avant le redémarrage : la batterie rend encore True, on affiche False
+    assert attendre(True, attendu, 1005) == (False, attendu)
+    # La batterie confirme : on suit de nouveau la lecture
+    assert attendre(False, attendu, 1060) == (False, None)
+    # Jamais confirmé : la valeur lue reprend le dessus après le délai
+    assert attendre(True, attendu, 1000 + delai) == (True, None)
+    # Rien en attente : la lecture telle quelle
+    assert attendre("local", None, 0) == ("local", None)
+
+
+def test_hems_arrete_reste_hors_hems_quel_que_soit_sys_state():
+    """Relevé réel du 17/12/2026 : sysState 1 ou 2 hors de tout groupe HEMS."""
+    console = dict(CONSOLE_REELLE)
+    for brut in (0, 1, 2):
+        console["HEMS.GetLcnStatus"] = {
+            "hemsId": 0, "running": False, "role": "unknown", "isMaster": False,
+            "lcnState": True, "cloudCtrl": False, "energyCount": 0, "sysState": brut}
+        d = _avec_console(console)
+        assert _valeur("hems", d) == "Hors HEMS", brut
+        assert _binaire("hems_actif", d) is False
+        assert capteurs.attributs_hems(d)["etat_systeme"] == brut
+
+
 CONSOLE_RESEAU = {
     "Device.GetInfo": {"ip": "10.0.0.38", "localApi": True, "ethSupported": True,
                        "ethConnected": True, "ethGotIp": True, "code": 200},

@@ -250,9 +250,13 @@ Le bouton relit la configuration MQTT vers Home Assistant de la batterie et la
 lui renvoie sans rien changer, ce qui la fait toujours redémarrer. Elle est
 injoignable une dizaine de secondes. Le bouton
 refuse d'agir si cette configuration ne peut pas être relue en entier, pour ne
-pas l'abîmer. Utile notamment pour sortir la batterie du contrôle du PowerHub,
-qui exige un redémarrage après la remise de `slaveAddr` à 0 (ce cas précis n'a
-pas encore été essayé avec ce bouton).
+pas l'abîmer.
+
+⚠️ Seul le **module réseau** redémarre. Ça ne suffit **pas** pour sortir la
+batterie du contrôle d'un PowerHub. Vérifié : RS485 débranché et `slaveAddr`
+remis à 0, la batterie n'exécutait toujours aucune consigne après ce
+redémarrage. Elle obéissait 10 s après un **redémarrage depuis l'application
+Zendure**, qui reste nécessaire dans ce cas.
 
 Sur un firmware plus ancien, ces entités restent indisponibles. Tout est
 regroupé dans la section **Batterie (console locale)** de la vue Réglages du

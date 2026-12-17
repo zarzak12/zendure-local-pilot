@@ -202,9 +202,18 @@ ACTIONS_PLANNING = {0: "veille", 1: "charge", 2: "décharge", 3: "charge seule"}
 
 
 def etat_hems(d: Donnees) -> str | None:
+    """État du HEMS, comme la console officielle le présente.
+
+    sysState seul ne suffit pas : hors HEMS (running à false), il varie au fil
+    des redémarrages et des reconnexions (0, 1 ou 2 relevés le 17/12/2026,
+    sans groupe, rôle « unknown »). La console affiche alors le rôle « NONE »
+    quel que soit sysState : on fait de même. La valeur brute reste en attribut.
+    """
     statut = d.rpc("HEMS.GetLcnStatus")
     if "sysState" not in statut:
         return None
+    if statut.get("running") is False:
+        return ETATS_HEMS[0]
     try:
         n = int(statut["sysState"])
     except (TypeError, ValueError):
@@ -235,6 +244,7 @@ def attributs_hems(d: Donnees) -> dict[str, Any]:
         marque = 0
     return {
         "en_marche": statut.get("running"),
+        "etat_systeme": statut.get("sysState"),
         "role": statut.get("role") or topo.get("role"),
         "pilotage_local": statut.get("lcnState"),
         "pilotage_cloud": statut.get("cloudCtrl"),

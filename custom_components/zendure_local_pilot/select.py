@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,7 +17,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MODES, VC_MODE
 from .coordinator import CoordinateurZendure, Donnees
-from .entity import EntiteZendure
+from .entity import DELAI_APPLICATION, EntiteZendure, valeur_attendue
 from .zendure import ErreurZendure
 
 
@@ -179,6 +180,8 @@ class ChoixZendure(EntiteZendure, SelectEntity):
         super().__init__(coordinateur, description.key, domaine="select")
         self.entity_description = description
         self._attr_options = list(description.options or [])
+        # Réglage envoyé à la console, pas encore confirmé (redémarrage).
+        self._attendu: tuple[str, float] | None = None
 
     @property
     def available(self) -> bool:
@@ -192,10 +195,15 @@ class ChoixZendure(EntiteZendure, SelectEntity):
     def current_option(self) -> str | None:
         if self.coordinator.data is None:
             return None
-        return self.entity_description.valeur(self.coordinator.data)
+        lue = self.entity_description.valeur(self.coordinator.data)
+        valeur, self._attendu = valeur_attendue(lue, self._attendu, time.monotonic())
+        return valeur
 
     async def async_select_option(self, option: str) -> None:
+        if self.entity_description.console:
+            self._attendu = (option, time.monotonic() + DELAI_APPLICATION)
         try:
             await self.entity_description.ecrire(self.coordinator, option)
         except ErreurZendure as err:
+            self._attendu = None
             raise HomeAssistantError(str(err)) from err

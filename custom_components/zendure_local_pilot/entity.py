@@ -2,12 +2,39 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .calculs import nom_modele
 from .const import DOMAIN, PREFIXE
 from .coordinator import CoordinateurZendure
+
+
+# Après un réglage qui redémarre la batterie (mode de connexion, rapport de
+# sécurité) : redémarrage d'une dizaine de secondes, puis relecture de la
+# console, au plus une minute plus tard. Sans cela, la relecture faite juste
+# après l'envoi rendait l'ancienne valeur et l'interrupteur revenait en
+# arrière dans HA alors que le réglage avait bien pris (constaté le 17/12/2026).
+DELAI_APPLICATION = 180.0
+
+
+def valeur_attendue(
+    lue: Any, attendu: tuple[Any, float] | None, maintenant: float
+) -> tuple[Any, tuple[Any, float] | None]:
+    """Valeur à afficher, et attente restante, après une écriture différée.
+
+    La valeur demandée s'affiche jusqu'à ce que la batterie la confirme. Si
+    elle ne l'a pas confirmée au bout du délai, c'est la valeur lue qui
+    reprend le dessus : un réglage refusé ne reste pas affiché.
+    """
+    if attendu is None:
+        return lue, None
+    valeur, fin = attendu
+    if lue == valeur or maintenant >= fin:
+        return lue, None
+    return valeur, attendu
 
 
 class EntiteZendure(CoordinatorEntity[CoordinateurZendure]):

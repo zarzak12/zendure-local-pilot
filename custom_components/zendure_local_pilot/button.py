@@ -84,8 +84,12 @@ CLE_REDEMARRAGE = "redemarrer_batterie"
 class BoutonRedemarrage(EntiteZendure, ButtonEntity):
     """Redémarre la batterie (réécriture à l'identique de sa config MQTT HA).
 
-    La batterie est injoignable une dizaine de secondes. Utile après un
-    passage sous le PowerHub (slaveAddr remis à 0), qui exige un redémarrage.
+    La batterie est injoignable une dizaine de secondes. Seul le module réseau
+    (ESP32) redémarre : essai du 17/12/2026, après une sortie du PowerHub
+    (RS485 débranché, slaveAddr remis à 0), la batterie n'exécutait toujours
+    aucune consigne après ce redémarrage, et obéissait 10 s après un
+    redémarrage depuis l'application Zendure. L'état d'esclave est gardé
+    ailleurs que dans le module réseau.
     """
 
     _attr_name = "Redémarrer la batterie"

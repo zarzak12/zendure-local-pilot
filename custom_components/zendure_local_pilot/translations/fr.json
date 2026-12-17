@@ -160,7 +160,7 @@
     },
     "restart_battery": {
       "name": "Redémarrer la batterie",
-      "description": "Redémarre la batterie en réécrivant à l'identique sa configuration MQTT vers Home Assistant (le firmware n'a pas de commande de redémarrage, mais celle-ci redémarre toujours la batterie). La batterie est injoignable une dizaine de secondes. Nécessaire après une sortie du contrôle du PowerHub (slaveAddr remis à 0).",
+      "description": "Redémarre la batterie en réécrivant à l'identique sa configuration MQTT vers Home Assistant (le firmware n'a pas de commande de redémarrage, mais celle-ci redémarre toujours la batterie). La batterie est injoignable une dizaine de secondes. Seul le module réseau redémarre : ça ne suffit pas pour sortir du contrôle du PowerHub (slaveAddr remis à 0), qui demande un redémarrage depuis l'application Zendure.",
       "fields": {
         "entry_id": {
           "name": "Installation",
