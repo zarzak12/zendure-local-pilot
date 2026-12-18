@@ -19,6 +19,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .calculs import alarmes_memoire, memoire_critique
 from .const import DOMAIN, VC_EN_VEILLE
 from .coordinator import CoordinateurZendure, Donnees
+from .diagnostic import libelle_raison_registre
 from .entity import EntiteShelly, EntiteZendure
 
 
@@ -208,6 +209,8 @@ BINAIRES: tuple[DescriptionBinaire, ...] = (
         present=lambda d: "planRunning" in d.rpc("Energy.GetLedger"),
         attributs=lambda d: {
             "raison": d.rpc("Energy.GetLedger").get("notReadyReason"),
+            "raison_libelle": libelle_raison_registre(
+                d.rpc("Energy.GetLedger").get("notReadyReason")),
             "horloge_valide": d.rpc("Energy.GetLedger").get("clockValid"),
             "politique_demarrage": d.rpc("Energy.GetLedger").get("startPolicy"),
             # N'avance que quand de l'énergie passe : ne date rien.

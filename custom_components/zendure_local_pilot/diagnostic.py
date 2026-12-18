@@ -29,6 +29,28 @@ SENS_AUTORISES = {
     3: "Bloquée",
 }
 
+# ---- Energy.GetLedger : pourquoi le registre n'est pas prêt ----
+
+# Valeurs de notReadyReason, d'après la page /energy de la console ; libellés
+# en nos mots. « ready » quand tout va bien.
+RAISONS_REGISTRE = {
+    "ready": "Prêt",
+    "waiting_time": "En attente d'une heure fiable (SNTP, MQTT, RPC ou Modbus)",
+    "plan_not_started": "Heure fiable, démarrage du plan d'énergie en attente",
+    # Le registre attend les données de la carte principale.
+    "waiting_data": "En attente des données de la carte principale",
+    "ledger_not_ready": "Registre non initialisé ou en échec",
+    "energy_disabled": "Service d'énergie désactivé dans ce firmware",
+}
+
+
+def libelle_raison_registre(code: Any) -> str | None:
+    """Libellé lisible de notReadyReason ; valeur inconnue signalée telle quelle."""
+    if code is None or code == "":
+        return None
+    return RAISONS_REGISTRE.get(str(code), f"Inconnue ({code})")
+
+
 # ---- Sys.GetZenconfig : configuration de compilation du module réseau ----
 
 # Seules ces clés sont retenues : le reste (broches, tampons, journaux)

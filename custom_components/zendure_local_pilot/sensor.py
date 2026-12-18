@@ -357,6 +357,19 @@ def attributs_phase(d: Donnees) -> dict[str, Any]:
     }
 
 
+def attributs_reculs(m: Memoire | None) -> dict[str, Any]:
+    """Les 10 derniers reculs, horodatés, tels que relevés."""
+    if m is None:
+        return {}
+    return {
+        "derniers": [
+            {**r, "instant": datetime.fromtimestamp(r["instant"], timezone.utc).isoformat()}
+            for r in m.reculs_registre[-10:]
+        ],
+        "dont_a_zero": sum(1 for r in m.reculs_registre if r.get("a_zero")),
+    }
+
+
 def attributs_redemarrages(m: Memoire | None) -> dict[str, Any]:
     if m is None:
         return {}
@@ -369,10 +382,12 @@ def attributs_redemarrages(m: Memoire | None) -> dict[str, Any]:
         # sont fusionnés. Une liste qui se remplit dit que le compte risque
         # d'être sous-estimé.
         "intervalles_sous_60s": m.intervalles_courts(),
-        # Plancher de bruit mesuré : plus grand écart entre deux instants de
-        # démarrage recalculés successifs sans redémarrage, et nombre de
-        # comparaisons. À comparer à la tolérance de 30 s.
+        # Plancher de bruit mesuré : les cinq plus grands écarts entre deux
+        # instants de démarrage recalculés successifs sans redémarrage, et le
+        # nombre de comparaisons. Une valeur isolée loin des autres trahit
+        # un redémarrage fusionné plutôt que du bruit. À comparer aux 30 s.
         "gigue_max_s": m.gigue_max_s,
+        "gigues_plus_grandes_s": list(m.gigues_max),
         "gigue_mesures": m.gigue_mesures,
     }
 
@@ -960,6 +975,14 @@ CAPTEURS: tuple[DescriptionCapteur, ...] = (
         attributs=lambda d: {"pret": d.rpc("Energy.GetLedger").get("ready"),
                              "raison": d.rpc("Energy.GetLedger").get("notReadyReason")},
     ),
+    # Cumuls du registre d'énergie qui ont reculé (la console les marque
+    # « NEGATIVE ») : chaque recul relevé tel quel, ampleur et retombée à
+    # zéro comprises, sans trancher entre corruption et remise à zéro.
+    _memo("registre_reculs", "registre cumuls en recul",
+          lambda m: m.reculs_registre_total if m.cumuls_registre else None,
+          state_class=SensorStateClass.TOTAL_INCREASING, icon="mdi:chart-line-variant",
+          entity_category=EntityCategory.DIAGNOSTIC,
+          attributs=lambda d: attributs_reculs(d.memoire)),
     # Compteur que lit le HEMS (bloc METER de la console) : absent sans HEMS.
     DescriptionCapteur(
         key="compteur_hems", name="compteur HEMS", icon="mdi:meter-electric",

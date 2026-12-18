@@ -278,6 +278,8 @@ TEXTES = [
                 name: Plan d'énergie actif
               - entity: sensor.{P}_registre_en_attente
                 name: Registre en attente d'envoi
+              - entity: sensor.{P}_registre_reculs
+                name: Cumuls du registre en recul
               - entity: sensor.{P}_compteur_hems
                 name: Compteur lu par le HEMS
               - entity: sensor.{P}_sens_autorises

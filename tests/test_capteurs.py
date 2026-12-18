@@ -1472,13 +1472,29 @@ def test_sante_du_registre_d_energie():
     assert _binaire("plan_energie_actif", d) is True
     assert _valeur("registre_en_attente", d) == 0
     plan = next(x for x in binaires.BINAIRES if x.key == "plan_energie_actif")
-    assert plan.attributs(d) == {"raison": "ready", "horloge_valide": True,
+    assert plan.attributs(d) == {"raison": "ready", "raison_libelle": "Prêt",
+                                 "horloge_valide": True,
                                  "politique_demarrage": "time_ready", "sequence": 18098}
     arrete = {**REGISTRE_REEL, "ready": False, "planRunning": False,
               "notReadyReason": "plan_not_started", "historyBatches": 37}
     d = _avec_console({**CONSOLE_REELLE, "Energy.GetLedger": arrete})
     assert _binaire("plan_energie_actif", d) is False
     assert _valeur("registre_en_attente", d) == 37
+    # Libellé lisible, valeur brute conservée à côté
+    assert plan.attributs(d)["raison"] == "plan_not_started"
+    assert plan.attributs(d)["raison_libelle"] == \
+        "Heure fiable, démarrage du plan d'énergie en attente"
+    diagnostic = sys.modules["zlp.diagnostic"]
+    libelle = diagnostic.libelle_raison_registre
+    assert set(diagnostic.RAISONS_REGISTRE) == {
+        "ready", "waiting_time", "plan_not_started", "waiting_data",
+        "ledger_not_ready", "energy_disabled"}
+    assert libelle("waiting_data") == "En attente des données de la carte principale"
+    assert libelle("nouvelle_raison") == "Inconnue (nouvelle_raison)"
+    assert libelle(None) is None and libelle("") is None
+    d = _avec_console({**CONSOLE_REELLE, "Energy.GetLedger": {
+        **REGISTRE_REEL, "notReadyReason": None}})
+    assert plan.attributs(d)["raison_libelle"] is None
     # Ancien registre sans ces champs (relevé du 17/12) : indisponibles
     d = _avec_console()
     assert _binaire("plan_energie_actif", d) == "INDISPONIBLE"
@@ -1720,9 +1736,38 @@ def test_attribut_des_intervalles_courts():
     assert jour.attributs(d)["intervalles_sous_60s"] == []
     # Gigue mesurée exposée telle quelle
     assert attributs["gigue_max_s"] is None and attributs["gigue_mesures"] == 0
-    d.memoire.gigue_max_s, d.memoire.gigue_mesures = 2.3, 1440
+    assert attributs["gigues_plus_grandes_s"] == []
+    d.memoire.gigues_max, d.memoire.gigue_mesures = [25.4, 2.9, 2.6, 2.3, 2.1], 1440
     attributs = jour.attributs(d)
-    assert (attributs["gigue_max_s"], attributs["gigue_mesures"]) == (2.3, 1440)
+    assert (attributs["gigue_max_s"], attributs["gigue_mesures"]) == (25.4, 1440)
+    assert attributs["gigues_plus_grandes_s"] == [25.4, 2.9, 2.6, 2.3, 2.1]
+
+
+
+def test_capteur_des_reculs_du_registre():
+    memoire = sys.modules["zlp.memoire"]
+    d = _avec_console()
+    d.memoire = memoire.Memoire()
+    # Rien relevé encore : indisponible plutôt que 0
+    assert _valeur("registre_reculs", d) == "INDISPONIBLE"
+    d.memoire.cumuls_registre = {"gridInput": [0, "valueMs"]}
+    assert _valeur("registre_reculs", d) == 0
+    d.memoire.reculs_registre = [
+        {"instant": LU_A, "canal": "gridInput", "avant_wh": 5.0, "apres_wh": 0.0,
+         "recul_wh": 5.0, "a_zero": True, "pret": True, "sequence_avant": 7,
+         "sequence_apres": 0},
+        {"instant": LU_A + 60, "canal": "outputHome", "avant_wh": 9.0, "apres_wh": 8.0,
+         "recul_wh": 1.0, "a_zero": False, "pret": True, "sequence_avant": 0,
+         "sequence_apres": 1},
+    ]
+    d.memoire.reculs_registre_total = 2
+    assert _valeur("registre_reculs", d) == 2
+    capteur = next(x for x in capteurs.CAPTEURS if x.key == "registre_reculs")
+    attributs = capteur.attributs(d)
+    assert attributs["dont_a_zero"] == 1
+    assert attributs["derniers"][0]["instant"].startswith("2026-12-")
+    assert attributs["derniers"][1]["canal"] == "outputHome"
+    assert capteur.attributs(_avec_console()) == {}
 
 
 if __name__ == "__main__":

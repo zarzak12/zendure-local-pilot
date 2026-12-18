@@ -790,6 +790,18 @@ redémarre. L'historique des mesures est conservé dans tous les cas.
 | **Script CPU** à 0 % en mode régulé | script tronqué | bouton **Redéployer le script** |
 | La puissance **Réseau** ne suit pas la consommation de la maison | mauvaise pince | **Pince réseau lue** (voir [A5](#a5--vérifier-que-tout-est-en-place-5-minutes)) |
 | Mise à jour du script en échec (alerte *Réparations*) | Shelly occupé ou injoignable | *Paramètres → Mises à jour → Script de régulation → Installer* |
+| Valeurs de la console de la batterie capricieuses ou indisponibles | page web de la batterie ouverte dans un navigateur | ferme-la (voir ci-dessous) |
+
+> ⚠️ **Ne laisse pas la page web de la batterie ouverte.** Sur les modèles à
+> module réseau ESP32-C3 (firmware 3.x), le serveur web de la batterie
+> n'accepte que **deux connexions à la fois** et garde chacune 5 s après la
+> dernière requête. Le script du Shelly en tient une, l'intégration l'autre.
+> La page `/energy` (graphiques d'énergie) se rafraîchit d'elle-même **toutes
+> les 60 s**, quelle que soit la puce et même dans un onglet en arrière-plan,
+> avec deux requêtes à chaque fois : tant qu'elle reste ouverte, elle prive
+> l'intégration de sa connexion. La page principale, elle, ne se rafraîchit
+> seule que sur ESP32-S3 ; sur C3, c'est le bouton *SYNC*. Consulte ces pages
+> brièvement, puis ferme l'onglet.
 
 **Journaux** : Paramètres → Système → Journaux, filtre `zendure_local_pilot`.
 Pour plus de détails, ajoute à `configuration.yaml` puis redémarre :
@@ -1489,6 +1501,46 @@ rejouer : ils restent sur ta machine, git les ignore. Voir
 
 Passe `let DEBUG = false;` à `true` en tête du script : chaque cycle logue
 mode, puissance réseau, consigne, consigne actuelle et état de veille dans la console Shelly.
+
+### Console locale de la batterie : ce que l'intégration en retient
+
+Sur les batteries dont le module réseau est en firmware 3.x, la batterie sert
+une console web locale. L'intégration en lit une partie, en lecture seule,
+par `POST /rpc` (corps JSON `{"method": …, "params": …}`). Ce qui suit décrit
+le comportement de cette console tel qu'on l'a constaté et tel que son code le
+montre, en nos mots ; la console elle-même appartient à Zendure et n'est pas
+reproduite ici.
+
+**Limites du serveur.** Sur un module réseau ESP32-C3 (cas de la 4000 MIX
+PRO) : deux connexions simultanées au plus, gardées 5 s après chaque
+requête ; corps de requête sous 512 octets. D'où des lectures
+espacées (une par minute pour la console) et l'avertissement sur la page
+`/energy` (voir [Dépannage de l'intégration](#dépannage-de-lintégration)).
+
+**Alarmes mémoire : les seuils sont ceux de Zendure.** Le capteur
+`memoire_critique` reprend à l'identique les trois alarmes que la console
+officielle affiche. Ce ne sont pas des choix de l'intégration :
+
+| Alarme | Condition (réponse de `Sys.GetMemory`) |
+|---|---|
+| Bloc TLS trop petit | arène TLS active (`arenaActive`) et `tlsContig` < 18 Ko (18 432 octets) |
+| Repli hors de l'arène TLS | `arenaFallback` > 0 |
+| Mémoire DMA basse | 0 < `dmaFree` < 16 Ko (16 384 octets) ; 0 vaut « non mesuré » |
+
+**Registre d'énergie (`Energy.GetLedger`).** La batterie tient elle-même des
+cumuls par canal (`gridInput`, `outputHome`, `solar1`…), en `wattMinutes` et
+en `valueMs` (W·ms, plus précis), sous forme de chaînes. Ils sont validés par
+créneaux de 60 s ; le firmware est configuré pour une remontée toutes les
+**3 minutes** (`ENERGY_REPORT_MINUTES=3` dans sa configuration). Quand le
+registre n'est pas prêt, `notReadyReason` vaut `waiting_time` (pas encore
+d'heure fiable), `plan_not_started`, `waiting_data` (en attente des données
+de la carte principale), `ledger_not_ready` ou `energy_disabled`.
+
+**Ce que l'intégration ne lit pas, exprès.** `Energy.ExportJson` ne renvoie
+pas un historique : seulement les créneaux **en attente d'envoi au cloud**,
+sans plage de temps. Rien ne dit si les lire les marque comme consommés ;
+l'intégration ne l'appelle donc jamais, pour ne pas risquer de priver le
+cloud Zendure de données qu'il n'a pas encore reçues.
 
 ### Sécurité intégrée
 

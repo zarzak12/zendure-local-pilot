@@ -1519,6 +1519,8 @@ views:
                 name: Plan d'énergie actif
               - entity: sensor.zendure_solarflow4000mix_registre_en_attente
                 name: Registre en attente d'envoi
+              - entity: sensor.zendure_solarflow4000mix_registre_reculs
+                name: Cumuls du registre en recul
               - entity: sensor.zendure_solarflow4000mix_compteur_hems
                 name: Compteur lu par le HEMS
               - entity: sensor.zendure_solarflow4000mix_sens_autorises

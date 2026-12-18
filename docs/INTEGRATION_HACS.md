@@ -241,7 +241,7 @@ minute :
 | Diagnostic | `firmware` (versions des modules), `batterie_demarrage`, `batterie_uptime`, `shelly_uptime`, `sens_autorises`, `connexion_reseau` (Ethernet ou Wi-Fi), `cloud_zendure`, `mqtt_ha`, `mise_a_jour_batterie`, `compteur_hems` (compteur lu par le HEMS : marque, IP, puissances par phase en attributs) |
 | Mémoire du module réseau | `memoire_libre` (détail TLS, DMA et arène en attributs), `dma_libre`, `binary_sensor.…_memoire_critique` |
 | Redémarrages | `redemarrages_jour` (total, dernier, écart médian en attributs), `phase_demarrage` |
-| Registre d'énergie | `binary_sensor.…_plan_energie_actif`, `registre_en_attente` |
+| Registre d'énergie | `binary_sensor.…_plan_energie_actif` (raison brute et en clair), `registre_en_attente`, `registre_reculs` |
 | Passeport batterie, par pack | `pack_1_passeport` (état et toutes les valeurs en attributs), `pack_1_cycles`, `pack_1_energie_echangee`, `pack_1_degradation`, `pack_1_capacite_nominale_bms` (Ah), `pack_1_capacite_restante_bms` (kWh) |
 | Limites du produit | `produit_charge_max`, `produit_decharge_max`, `produit_sortie_min` (entrées PV, prises de secours, RS485, Ethernet en attributs) |
 | Configuration | `select.…_mode_connexion` (cloud ou local), `switch.…_rapport_securite` (mode local seulement), `button.…_redemarrer_batterie` |
@@ -312,15 +312,29 @@ Deux limites du compte :
   redémarrages pendant ce temps n'en font qu'un.
 
 La tolérance de 30 s n'est pas tirée d'une mesure. Pour qu'elle puisse l'être,
-l'attribut `gigue_max_s` relève le plus grand écart observé entre deux
-instants de démarrage recalculés successivement sans redémarrage (lectures à
-moins de 10 min d'intervalle, dans la même session de Home Assistant), et
-`gigue_mesures` le nombre de comparaisons. Après quelques jours, il dit de
-combien la tolérance pourrait être resserrée.
+l'attribut `gigues_plus_grandes_s` relève les cinq plus grands écarts
+observés entre deux instants de démarrage recalculés successivement sans
+redémarrage (lectures à moins de 10 min d'intervalle, dans la même session
+de Home Assistant), `gigue_max_s` le premier d'entre eux, et
+`gigue_mesures` le nombre de comparaisons. Cinq valeurs plutôt qu'une : un
+vrai redémarrage fusionné y apparaîtrait comme une valeur isolée, loin des
+autres, au lieu de gonfler un maximum unique. Après quelques jours, elles
+disent de combien la tolérance pourrait être resserrée.
 
-**Registre d'énergie.** `plan_energie_actif` reprend `planRunning`
-(raison et horloge en attributs) ; `registre_en_attente` compte les lots
-pas encore envoyés au cloud. Un arriéré qui grossit signale un envoi bloqué.
+**Registre d'énergie.** `plan_energie_actif` reprend `planRunning`, avec en
+attributs la raison telle que la batterie la donne (`raison`) et en clair
+(`raison_libelle`) : `waiting_time` (pas encore d'heure fiable),
+`plan_not_started`, `waiting_data` (le registre attend les données de la
+carte principale), `ledger_not_ready`, `energy_disabled`.
+`registre_en_attente` compte les lots pas encore envoyés au cloud : un
+arriéré qui grossit signale un envoi bloqué.
+
+`registre_reculs` compte les cumuls du registre qui ont reculé d'une lecture
+à l'autre (la console Zendure les marque « NEGATIVE »). Chaque recul est
+relevé tel quel : canal, avant, après, ampleur, retombée à zéro ou non,
+registre prêt ou non, séquence avant et après. L'intégration ne tranche pas
+entre une corruption (léger recul) et une remise à zéro : c'est aux données
+de le dire. Les 50 derniers sont gardés, les 10 plus récents en attribut.
 
 **Sens autorisés** (`faultLevel`) : charge et décharge, charge seule,
 décharge seule ou bloquée. Ce n'est pas un défaut : une batterie saine

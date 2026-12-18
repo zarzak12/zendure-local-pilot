@@ -503,6 +503,97 @@ def test_gigue_mesuree_sans_redemarrage():
     assert m2.redemarrages_total == 1
 
 
+
+def test_gigue_garde_les_cinq_plus_grandes_valeurs():
+    """Une valeur isolée (redémarrage fusionné) reste visible à côté des
+    autres, au lieu de se cacher derrière un maximum unique."""
+    m = memoire.Memoire()
+    for ecart in (0.4, 2.1, 1.3, 25.4, 2.9, 0.2, 2.6, 2.3, 1.9):
+        m._mesurer_gigue(ecart, 100.0, 40.0)
+    assert m.gigues_max == [25.4, 2.9, 2.6, 2.3, 2.1]
+    assert m.gigue_max_s == 25.4 and m.gigue_mesures == 9
+    # Écarts négatifs comptés en valeur absolue
+    m._mesurer_gigue(-3.4, 100.0, 40.0)
+    assert m.gigues_max == [25.4, 3.4, 2.9, 2.6, 2.3]
+    # Sauvegardées et reprises
+    m2 = memoire.Memoire.depuis_dict(m.en_dict())
+    assert m2.gigues_max == m.gigues_max and m2.gigue_max_s == 25.4
+
+
+class ReleveRegistre(Releve):
+    """Relevé portant une lecture d'Energy.GetLedger."""
+
+    def __init__(self, canaux, lu_a, pret=True, sequence=18098):
+        super().__init__({"electricLevel": 50})
+        self.console = {"Energy.GetLedger": {"ready": pret, "sequence": sequence,
+                                             "slotSeconds": 60, "channels": canaux}}
+        self.console_lue_a = {"Energy.GetLedger": lu_a}
+
+
+def _canal(nom, valeur_ms=None, watt_minutes=None):
+    c = {"index": 1, "name": nom, "type": 1}
+    if valeur_ms is not None:
+        c["valueMs"] = str(valeur_ms)
+    if watt_minutes is not None:
+        c["wattMinutes"] = str(watt_minutes)
+    return c
+
+
+def test_reculs_du_registre_releves_sans_etre_classes():
+    t0 = T0.timestamp()
+    m = memoire.Memoire()
+    wh = 3_600_000                                   # 1 Wh en W·ms
+    # Premier relevé : référence ; un cumul qui monte n'est pas un recul
+    m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 100_000 * wh)], t0), T0)
+    m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 100_250 * wh)], t0 + 60,
+                                   sequence=18099), T0)
+    assert m.reculs_registre_total == 0 and m.cumuls_registre["gridInput"][1] == "valueMs"
+    # Même lecture revue (cache) : rien
+    m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 1 * wh)], t0 + 60), T0)
+    assert m.reculs_registre_total == 0
+    # Léger recul : relevé, pas à zéro
+    m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 100_248 * wh)], t0 + 120,
+                                   sequence=18100), T0)
+    assert m.reculs_registre[-1] == {
+        "instant": t0 + 120, "canal": "gridInput", "avant_wh": 100_250.0,
+        "apres_wh": 100_248.0, "recul_wh": 2.0, "a_zero": False, "pret": True,
+        "sequence_avant": 18099, "sequence_apres": 18100}
+    # Retombée à zéro, registre pas prêt, séquence repartie : tout est noté,
+    # rien n'est décidé
+    m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 0)], t0 + 180, pret=False,
+                                   sequence=0), T0)
+    dernier = m.reculs_registre[-1]
+    assert dernier["a_zero"] is True and dernier["recul_wh"] == 100_248.0
+    assert dernier["pret"] is False and dernier["sequence_avant"] == 18100
+    assert dernier["sequence_apres"] == 0 and m.reculs_registre_total == 2
+    # Recul de moins de 1 W·min : visible grâce à valueMs
+    m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 50_000)], t0 + 240), T0)
+    m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 20_000)], t0 + 300), T0)
+    assert m.reculs_registre_total == 3 and m.reculs_registre[-1]["recul_wh"] == 0.008
+    # Changement d'unité (wattMinutes seul) : pas comparé, nouvelle référence
+    m.mettre_a_jour(ReleveRegistre([_canal("gridInput", watt_minutes=0)], t0 + 360), T0)
+    assert m.reculs_registre_total == 3
+    assert m.cumuls_registre["gridInput"] == [0, "wattMinutes"]
+    # Canaux indépendants, valeurs illisibles ignorées
+    m.mettre_a_jour(ReleveRegistre([_canal("outputHome", watt_minutes=900),
+                                    {"name": "solar1", "valueMs": "x"}], t0 + 420), T0)
+    m.mettre_a_jour(ReleveRegistre([_canal("outputHome", watt_minutes=899)], t0 + 480), T0)
+    assert m.reculs_registre[-1]["canal"] == "outputHome"
+    assert m.reculs_registre[-1]["recul_wh"] == round(60_000 / wh, 3)
+    assert "solar1" not in m.cumuls_registre
+    # Sauvegardé : un recul pendant un arrêt de HA est vu au retour
+    m2 = memoire.Memoire.depuis_dict(m.en_dict())
+    assert m2.reculs_registre == m.reculs_registre and m2.reculs_registre_total == 4
+    m2.mettre_a_jour(ReleveRegistre([_canal("outputHome", watt_minutes=0)], t0 + 9000), T0)
+    assert m2.reculs_registre_total == 5 and m2.reculs_registre[-1]["a_zero"] is True
+    # Les 50 derniers seulement, le total continue
+    for k in range(120):                             # un recul sur deux : 60
+        m2.mettre_a_jour(ReleveRegistre([_canal("outputHome", watt_minutes=10 - k % 2)],
+                                        t0 + 10_000 + 60 * k), T0)
+    assert len(m2.reculs_registre) == memoire.RECULS_GARDES == 50
+    assert m2.reculs_registre_total == 5 + 60
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     echecs = 0

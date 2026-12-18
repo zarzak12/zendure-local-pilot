@@ -57,14 +57,41 @@ PLAUSIBLE_MIN, PLAUSIBLE_MAX = 0.4, 1.3
 #   ce temps n'en font qu'un.
 TOLERANCE_DEMARRAGE_S = 30
 SEUIL_INTERVALLE_COURT_S = 60
-# Gigue mesurée (gigue_max_s) : plus grand écart entre deux instants de
-# démarrage recalculés successifs sans redémarrage détecté. C'est le plancher
-# de bruit réel de la mesure, observé plutôt que supposé : il dira de combien
-# la tolérance de 30 s pourrait être resserrée. Seules comptent deux lectures
-# à moins de ECART_GIGUE_MAX_S d'intervalle, dans la même session de Home
-# Assistant : après une coupure, l'écart mêlerait la dérive de l'horloge.
+# Gigue mesurée : les GIGUES_GARDEES plus grands écarts entre deux instants
+# de démarrage recalculés successifs sans redémarrage détecté. C'est le
+# plancher de bruit réel de la mesure, observé plutôt que supposé : il dira de
+# combien la tolérance de 30 s pourrait être resserrée. Plusieurs valeurs et
+# non un maximum : un vrai redémarrage fusionné (moins de 30 s) y ferait une
+# valeur isolée, repérable à côté des autres ; un maximum seul la cacherait et
+# justifierait à tort de garder la tolérance large. Seules comptent deux
+# lectures à moins de ECART_GIGUE_MAX_S d'intervalle, dans la même session de
+# Home Assistant : après une coupure, l'écart mêlerait la dérive de l'horloge.
 ECART_GIGUE_MAX_S = 600
+GIGUES_GARDEES = 5
 REDEMARRAGES_MAX = 200
+
+# Cumuls du registre d'énergie (Energy.GetLedger) qui reculent : chaque recul
+# est relevé tel quel (ampleur, retombée à zéro ou non, séquence, registre
+# prêt ou non), sans décider dans le code s'il s'agit d'une corruption ou
+# d'une remise à zéro. On classera sur les données.
+RECULS_GARDES = 50
+
+
+def _cumul_canal(canal: dict[str, Any]) -> tuple[int, str] | None:
+    """Cumul d'un canal du registre en W·ms, avec sa source.
+
+    Les deux champs sont des chaînes (au-delà de 2^32). valueMs est préféré :
+    wattMinutes, tronqué à la minute, cacherait un recul de moins de 1 W·min.
+    """
+    for champ, facteur in (("valueMs", 1), ("wattMinutes", 60000)):
+        valeur = canal.get(champ)
+        if valeur is None or isinstance(valeur, bool):
+            continue
+        try:
+            return int(str(valeur)) * facteur, champ
+        except ValueError:
+            continue
+    return None
 
 
 def _f(source: dict[str, Any], cle: str) -> float:
@@ -125,10 +152,17 @@ class Memoire:
         # à comparer deux lectures consécutives : la dérive de l'horloge de la
         # batterie ne s'accumule pas sur une longue durée de fonctionnement.
         self.demarrage_lu: float | None = None
-        # Plus grand écart observé entre deux instants recalculés successifs
-        # sans redémarrage (s), et nombre de comparaisons qui l'ont mesuré.
-        self.gigue_max_s: float | None = None
+        # Plus grands écarts observés entre deux instants recalculés
+        # successifs sans redémarrage (s, du plus grand au plus petit), et
+        # nombre de comparaisons qui les ont mesurés.
+        self.gigues_max: list[float] = []
         self.gigue_mesures = 0
+        # Registre d'énergie : dernier cumul vu par canal ([valeur en W·ms,
+        # source « valueMs » ou « wattMinutes »]), dernière séquence, reculs.
+        self.cumuls_registre: dict[str, list[Any]] = {}
+        self.sequence_registre: int | None = None
+        self.reculs_registre: list[dict[str, Any]] = []
+        self.reculs_registre_total = 0
         # Relevé précédent : volontairement NON sauvegardé, pour ne jamais
         # intégrer à travers un redémarrage de Home Assistant.
         self._prec: dict[str, Any] | None = None
@@ -137,6 +171,7 @@ class Memoire:
         self._etat_prec: str | None = None
         self._ac_mode_prec: int | None = None
         self._uptime_lu_a: float | None = None
+        self._registre_lu_a: float | None = None
 
     # -- persistance ---------------------------------------------------------
 
@@ -146,7 +181,9 @@ class Memoire:
                "rendement_charge", "rendement_decharge", "seaux_charge", "seaux_decharge",
                "derniere_calibration", "packs", "amorcee",
                "redemarrages", "redemarrages_jour", "redemarrages_total", "dernier_demarrage",
-               "demarrage_lu", "gigue_max_s", "gigue_mesures")
+               "demarrage_lu", "gigues_max", "gigue_mesures",
+               "cumuls_registre", "sequence_registre", "reculs_registre",
+               "reculs_registre_total")
 
     def en_dict(self) -> dict[str, Any]:
         return {cle: getattr(self, cle) for cle in self._CHAMPS}
@@ -206,6 +243,7 @@ class Memoire:
 
         self._zero_soutirage(donnees.reseau, t)
         self._redemarrages(donnees)
+        self._reculs_registre(donnees)
 
         if not donnees.batterie_joignable:
             self._prec = None
@@ -288,8 +326,12 @@ class Memoire:
         self.redemarrages_jour += 1
         self.redemarrages_total += 1
 
+    @property
+    def gigue_max_s(self) -> float | None:
+        return self.gigues_max[0] if self.gigues_max else None
+
     def _mesurer_gigue(self, ecart: float, lu_a: float, lu_precedent: float | None) -> None:
-        """Retient le plus grand écart sans redémarrage, en valeur absolue.
+        """Retient les plus grands écarts sans redémarrage, en valeur absolue.
 
         Ignoré si la lecture précédente n'est pas de cette session ou date de
         plus de ECART_GIGUE_MAX_S, et si l'écart dépasse la tolérance (heure
@@ -300,9 +342,54 @@ class Memoire:
         if abs(ecart) > TOLERANCE_DEMARRAGE_S:
             return
         self.gigue_mesures += 1
-        valeur = round(abs(ecart), 1)
-        if self.gigue_max_s is None or valeur > self.gigue_max_s:
-            self.gigue_max_s = valeur
+        self.gigues_max = sorted(self.gigues_max + [round(abs(ecart), 1)],
+                                 reverse=True)[:GIGUES_GARDEES]
+
+    def _reculs_registre(self, donnees) -> None:
+        """Relève chaque cumul du registre d'énergie qui recule.
+
+        Seule une nouvelle lecture d'Energy.GetLedger est comparée à la
+        précédente, canal par canal, et seulement dans la même unité :
+        valueMs (W·ms) si la batterie le donne, sinon wattMinutes. Le premier
+        relevé d'un canal sert de référence. Les cumuls sont sauvegardés : un
+        recul survenu pendant un arrêt de Home Assistant est vu au retour.
+        """
+        console = getattr(donnees, "console", None) or {}
+        lues = getattr(donnees, "console_lue_a", None) or {}
+        registre = console.get("Energy.GetLedger") or {}
+        lu_a = lues.get("Energy.GetLedger")
+        if not registre or _nombre(lu_a) is None or lu_a == self._registre_lu_a:
+            return
+        self._registre_lu_a = lu_a
+        sequence = registre.get("sequence")
+        if isinstance(sequence, bool) or not isinstance(sequence, int):
+            sequence = None
+        for canal in registre.get("channels") or []:
+            if not isinstance(canal, dict) or not canal.get("name"):
+                continue
+            lu = _cumul_canal(canal)
+            if lu is None:
+                continue
+            nom = str(canal["name"])
+            avant = self.cumuls_registre.get(nom)
+            self.cumuls_registre[nom] = [lu[0], lu[1]]
+            if avant is None or avant[1] != lu[1] or lu[0] >= avant[0]:
+                continue
+            self.reculs_registre.append({
+                "instant": float(lu_a),
+                "canal": nom,
+                "avant_wh": round(avant[0] / 3.6e6, 3),
+                "apres_wh": round(lu[0] / 3.6e6, 3),
+                "recul_wh": round((avant[0] - lu[0]) / 3.6e6, 3),
+                "a_zero": lu[0] == 0,
+                "pret": registre.get("ready"),
+                "sequence_avant": self.sequence_registre,
+                "sequence_apres": sequence,
+            })
+            del self.reculs_registre[:-RECULS_GARDES]
+            self.reculs_registre_total += 1
+        if sequence is not None:
+            self.sequence_registre = sequence
 
     def _ecarts_redemarrages(self) -> list[float]:
         instants = sorted(self.redemarrages)
