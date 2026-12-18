@@ -19,6 +19,9 @@ tests/releves/*
 
 # --- Notes personnelles sur la console locale de la batterie : jamais publiées ---
 docs/CONSOLE_LOCALE.md
+# Pages web servies par la batterie (/ et /energy), gardées comme référence.
+# Code de Zendure, sans licence : ne pas le redistribuer dans ce dépôt MIT.
+docs/reference_console/
 
 # --- Python (intégration HACS) ---
 __pycache__/

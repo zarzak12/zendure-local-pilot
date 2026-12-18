@@ -369,6 +369,11 @@ def attributs_redemarrages(m: Memoire | None) -> dict[str, Any]:
         # sont fusionnés. Une liste qui se remplit dit que le compte risque
         # d'être sous-estimé.
         "intervalles_sous_60s": m.intervalles_courts(),
+        # Plancher de bruit mesuré : plus grand écart entre deux instants de
+        # démarrage recalculés successifs sans redémarrage, et nombre de
+        # comparaisons. À comparer à la tolérance de 30 s.
+        "gigue_max_s": m.gigue_max_s,
+        "gigue_mesures": m.gigue_mesures,
     }
 
 

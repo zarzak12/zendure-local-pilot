@@ -311,6 +311,13 @@ Deux limites du compte :
   (une par minute). Si Home Assistant est arrêté deux heures, cinq
   redémarrages pendant ce temps n'en font qu'un.
 
+La tolérance de 30 s n'est pas tirée d'une mesure. Pour qu'elle puisse l'être,
+l'attribut `gigue_max_s` relève le plus grand écart observé entre deux
+instants de démarrage recalculés successivement sans redémarrage (lectures à
+moins de 10 min d'intervalle, dans la même session de Home Assistant), et
+`gigue_mesures` le nombre de comparaisons. Après quelques jours, il dit de
+combien la tolérance pourrait être resserrée.
+
 **Registre d'énergie.** `plan_energie_actif` reprend `planRunning`
 (raison et horloge en attributs) ; `registre_en_attente` compte les lots
 pas encore envoyés au cloud. Un arriéré qui grossit signale un envoi bloqué.

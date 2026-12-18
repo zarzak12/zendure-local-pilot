@@ -462,6 +462,47 @@ def test_limite_un_seul_redemarrage_par_intervalle_de_sondage():
     assert m.redemarrages == [pendant[-1]]
 
 
+def test_gigue_mesuree_sans_redemarrage():
+    """Plancher de bruit : plus grand écart entre deux instants recalculés
+    successifs sans redémarrage. Mesuré, jamais supposé."""
+    t0 = T0.timestamp()
+    m = memoire.Memoire()
+    assert m.gigue_max_s is None and m.gigue_mesures == 0
+    vrai = t0 - 5000.6
+    latences = (0.04, 1.8, 0.5, 6.9, 0.1, 1.3)
+    calcules = []
+    for k, latence in enumerate(latences):
+        reponse = t0 + 20.45 + 60 * k
+        lu = reponse + latence
+        m.mettre_a_jour(ReleveConsole(int(reponse - vrai), lu),
+                        T0 + timedelta(seconds=lu - t0))
+        calcules.append(m.demarrage_lu)
+    ecarts = [abs(b - a) for a, b in zip(calcules, calcules[1:])]
+    # Même calcul fait à part : la première lecture n'est que la référence
+    assert m.gigue_mesures == len(latences) - 1
+    assert m.gigue_max_s == round(max(ecarts), 1) and m.gigue_max_s > 6
+    assert m.redemarrages_total == 0
+    # Un vrai redémarrage n'est pas de la gigue
+    gigue = m.gigue_max_s
+    lu = t0 + 400
+    m.mettre_a_jour(ReleveConsole(12, lu), T0 + timedelta(seconds=400))
+    assert m.redemarrages_total == 1 and m.gigue_max_s == gigue
+    assert m.gigue_mesures == len(latences) - 1
+    # Lectures espacées de plus de 10 min : pas mesuré (dérive mêlée)
+    m.mettre_a_jour(ReleveConsole(12 + 900 + 9, lu + 900), T0 + timedelta(seconds=1300))
+    assert m.gigue_mesures == len(latences) - 1 and m.gigue_max_s == gigue
+    # Heure de Home Assistant reculée de 2 min : pas du bruit, ignoré
+    m.mettre_a_jour(ReleveConsole(12 + 960 + 120, lu + 960), T0 + timedelta(seconds=1360))
+    assert m.gigue_mesures == len(latences) - 1 and m.redemarrages_total == 1
+    # Sauvegardé ; après une relance de Home Assistant, la première lecture
+    # n'est comparée à rien pour la gigue (dérive pendant la coupure)
+    m2 = memoire.Memoire.depuis_dict(m.en_dict())
+    assert m2.gigue_max_s == gigue and m2.gigue_mesures == len(latences) - 1
+    m2.mettre_a_jour(ReleveConsole(12 + 4000 + 120 + 25, lu + 4000), T0 + timedelta(hours=2))
+    assert m2.gigue_mesures == len(latences) - 1
+    assert m2.redemarrages_total == 1
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     echecs = 0

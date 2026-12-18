@@ -57,6 +57,13 @@ PLAUSIBLE_MIN, PLAUSIBLE_MAX = 0.4, 1.3
 #   ce temps n'en font qu'un.
 TOLERANCE_DEMARRAGE_S = 30
 SEUIL_INTERVALLE_COURT_S = 60
+# Gigue mesurée (gigue_max_s) : plus grand écart entre deux instants de
+# démarrage recalculés successifs sans redémarrage détecté. C'est le plancher
+# de bruit réel de la mesure, observé plutôt que supposé : il dira de combien
+# la tolérance de 30 s pourrait être resserrée. Seules comptent deux lectures
+# à moins de ECART_GIGUE_MAX_S d'intervalle, dans la même session de Home
+# Assistant : après une coupure, l'écart mêlerait la dérive de l'horloge.
+ECART_GIGUE_MAX_S = 600
 REDEMARRAGES_MAX = 200
 
 
@@ -118,6 +125,10 @@ class Memoire:
         # à comparer deux lectures consécutives : la dérive de l'horloge de la
         # batterie ne s'accumule pas sur une longue durée de fonctionnement.
         self.demarrage_lu: float | None = None
+        # Plus grand écart observé entre deux instants recalculés successifs
+        # sans redémarrage (s), et nombre de comparaisons qui l'ont mesuré.
+        self.gigue_max_s: float | None = None
+        self.gigue_mesures = 0
         # Relevé précédent : volontairement NON sauvegardé, pour ne jamais
         # intégrer à travers un redémarrage de Home Assistant.
         self._prec: dict[str, Any] | None = None
@@ -135,7 +146,7 @@ class Memoire:
                "rendement_charge", "rendement_decharge", "seaux_charge", "seaux_decharge",
                "derniere_calibration", "packs", "amorcee",
                "redemarrages", "redemarrages_jour", "redemarrages_total", "dernier_demarrage",
-               "demarrage_lu")
+               "demarrage_lu", "gigue_max_s", "gigue_mesures")
 
     def en_dict(self) -> dict[str, Any]:
         return {cle: getattr(self, cle) for cle in self._CHAMPS}
@@ -259,6 +270,7 @@ class Memoire:
             return
         if lu_a == self._uptime_lu_a:
             return
+        lu_precedent = self._uptime_lu_a
         self._uptime_lu_a = lu_a
         demarrage = round(float(lu_a) - float(uptime), 1)
         precedent = self.demarrage_lu
@@ -266,13 +278,31 @@ class Memoire:
         if precedent is None:
             self.dernier_demarrage = demarrage
             return
-        if demarrage - precedent <= TOLERANCE_DEMARRAGE_S:
+        ecart = demarrage - precedent
+        if ecart <= TOLERANCE_DEMARRAGE_S:
+            self._mesurer_gigue(ecart, lu_a, lu_precedent)
             return
         self.dernier_demarrage = demarrage
         self.redemarrages.append(demarrage)
         del self.redemarrages[:-REDEMARRAGES_MAX]
         self.redemarrages_jour += 1
         self.redemarrages_total += 1
+
+    def _mesurer_gigue(self, ecart: float, lu_a: float, lu_precedent: float | None) -> None:
+        """Retient le plus grand écart sans redémarrage, en valeur absolue.
+
+        Ignoré si la lecture précédente n'est pas de cette session ou date de
+        plus de ECART_GIGUE_MAX_S, et si l'écart dépasse la tolérance (heure
+        de Home Assistant reculée : ce n'est pas du bruit de mesure).
+        """
+        if lu_precedent is None or float(lu_a) - float(lu_precedent) > ECART_GIGUE_MAX_S:
+            return
+        if abs(ecart) > TOLERANCE_DEMARRAGE_S:
+            return
+        self.gigue_mesures += 1
+        valeur = round(abs(ecart), 1)
+        if self.gigue_max_s is None or valeur > self.gigue_max_s:
+            self.gigue_max_s = valeur
 
     def _ecarts_redemarrages(self) -> list[float]:
         instants = sorted(self.redemarrages)

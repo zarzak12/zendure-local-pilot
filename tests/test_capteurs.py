@@ -1718,6 +1718,11 @@ def test_attribut_des_intervalles_courts():
     assert attributs["intervalles_sous_60s"] == [45.0, 31.5]
     d.memoire.redemarrages = [b, b + 180, b + 400]
     assert jour.attributs(d)["intervalles_sous_60s"] == []
+    # Gigue mesurée exposée telle quelle
+    assert attributs["gigue_max_s"] is None and attributs["gigue_mesures"] == 0
+    d.memoire.gigue_max_s, d.memoire.gigue_mesures = 2.3, 1440
+    attributs = jour.attributs(d)
+    assert (attributs["gigue_max_s"], attributs["gigue_mesures"]) == (2.3, 1440)
 
 
 if __name__ == "__main__":
