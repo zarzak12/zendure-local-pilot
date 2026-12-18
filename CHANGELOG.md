@@ -4,7 +4,7 @@ Chaque section sert aussi de notes de version pour la release GitHub
 correspondante. Les versions antérieures à 1.5.5 sont décrites dans les
 [releases GitHub](https://github.com/zarzak12/zendure-local-pilot/releases).
 
-## 1.5.5 — non publiée
+## 1.5.5 — 18 décembre 2026
 
 ### Nouveautés (diagnostic)
 
