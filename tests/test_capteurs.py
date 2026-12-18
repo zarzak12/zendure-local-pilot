@@ -1694,6 +1694,41 @@ def test_compteur_lu_par_le_hems():
     assert _valeur("compteur_hems", d) == "UNKNOWN (7)"
 
 
+def test_bloc_ticket_du_passeport_non_alimente():
+    """Sortie de diagnostic collable dans un ticket fabricant : firmware,
+    dernier démarrage, durée du défaut, champs concernés. Jamais de SN."""
+    diagnostics = _charge("diagnostics")
+    reel = _passeport_non_alimente()
+    console = {**CONSOLE_REELLE, "Device.GetPack": {"packData": [reel], "code": 200}}
+    d = _avec_console(console)
+    d.passeports_vides = {"BEAAXXXXX000001": LU_A - 47 * 60}
+    d.memoire = _memoire_neuve()
+    d.memoire.dernier_demarrage = LU_A - 640
+    sortie = diagnostics.diagnostics_depuis(d, LU_A)
+    ticket = sortie["ticket_passeport"]
+    assert ticket[0].startswith("Battery passport returned but not populated")
+    assert ticket[1] == ("Firmware: MASTER 2.1.15, AC 2.1.44, BMS_AB3600Pro 1.0.51, "
+                         "ESP32 3.0.34")
+    assert ticket[2].startswith("Last boot (network module uptime): 2026-12-")
+    assert ticket[3] == "Pack 1: 43/43 passport fields present"
+    assert ticket[4].startswith("Pack 1: factory constants at 0 or missing since 47 min")
+    assert ticket[4].endswith("batRateCapAh, batRateEngkWh, batSysRateVoltV, batCycleLifeNbr")
+    assert ticket[5].startswith("Pack 1: other fields at 0 (31): ")
+    assert "batCycleNbr" in ticket[5] and "batInitRtePct" not in ticket[5]
+    # Aucun numéro de série, même fictif, ni adresse
+    texte = "\n".join(ticket)
+    assert "BEAA" not in texte and "EEE3" not in texte and "192." not in texte
+    # Passeport alimenté, ou pas encore de relevé : rien
+    console_ok = {**CONSOLE_REELLE, "Device.GetPack": {"packData": [PASSEPORT_REMPLI]}}
+    assert diagnostics.diagnostics_depuis(_avec_console(console_ok), LU_A) == \
+        {"ticket_passeport": None}
+    assert diagnostics.diagnostics_depuis(None, LU_A) == {"ticket_passeport": None}
+    # Durée inconnue (relance de Home Assistant) et mémoire absente
+    d.passeports_vides, d.memoire = {}, None
+    ticket = diagnostics.diagnostics_depuis(d, LU_A)["ticket_passeport"]
+    assert ticket[2].endswith("unknown") and "since unknown" in ticket[4]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     echecs = 0

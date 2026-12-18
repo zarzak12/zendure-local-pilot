@@ -164,6 +164,45 @@ def coherence_packs(pack_num: Any, pack_data: Any) -> str | None:
     return " ; ".join(anomalies) or None
 
 
+def _iso(t: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ticket_passeport(versions: dict[str, str], demarrage: float | None,
+                     pack_data: Any, vides: dict[str, float],
+                     maintenant: float) -> list[str] | None:
+    """Défaut du passeport, prêt à coller dans un ticket fabricant (anglais).
+
+    Version des firmwares, dernier démarrage connu, depuis quand les
+    constantes d'usine sont à 0, et les champs concernés. Aucun numéro de
+    série : à ajouter soi-même dans le ticket. None : rien à signaler.
+    """
+    packs = [p for p in pack_data if isinstance(p, dict)] if isinstance(pack_data, list) else []
+    concernes = [(i, p) for i, p in enumerate(packs) if passeport_non_alimente(p)]
+    if not concernes:
+        return None
+    lignes = [
+        "Battery passport returned but not populated (local RPC Device.GetPack)",
+        "Firmware: " + (", ".join(f"{m} {v}" for m, v in versions.items()) or "unknown"),
+        "Last boot (network module uptime): " + (_iso(demarrage) if demarrage else "unknown"),
+    ]
+    for i, pack in concernes:
+        presents = champs_passeport_presents(pack)
+        constantes = [c for c in CHAMPS_REMPLIS if not nombre(pack.get(c))]
+        autres = [c for c in presents if c not in CHAMPS_REMPLIS and nombre(pack.get(c)) == 0]
+        depuis = vides.get(str(pack.get("sn")))
+        duree = (f"{int((maintenant - depuis) // 60)} min (first seen {_iso(depuis)})"
+                 if depuis is not None else "unknown")
+        lignes += [
+            f"Pack {i + 1}: {len(presents)}/{len(CHAMPS_PASSEPORT)} passport fields present",
+            f"Pack {i + 1}: factory constants at 0 or missing since {duree}: "
+            + ", ".join(constantes),
+            f"Pack {i + 1}: other fields at 0 ({len(autres)}): " + ", ".join(autres),
+        ]
+    return lignes
+
+
 def _ecart_relatif(a: float, b: float) -> float:
     return abs(a - b) / max(abs(b), 1e-9)
 

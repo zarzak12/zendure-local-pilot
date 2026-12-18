@@ -270,6 +270,13 @@ retourne pas, ou des packs sans aucun champ de passeport (non pris en
 charge). `vide_depuis_min` dit depuis combien de minutes le passeport est
 non alimenté.
 
+Pour un ticket chez le fabricant : *Paramètres → Appareils et services →
+Zendure Local Pilot → ⋮ → Télécharger les diagnostics*. Le bloc
+`ticket_passeport`, en anglais, reprend les versions des firmwares, le
+dernier démarrage, depuis quand les constantes d'usine sont à 0 et la liste
+des champs concernés. Il ne contient ni numéro de série ni adresse : ajoute
+le numéro de série toi-même dans le ticket.
+
 **Mémoire critique.** Les seuils sont ceux de la console Zendure elle-même,
 repris tels quels : plus grand bloc de l'arène TLS sous 18 Ko (arène
 active), au moins un repli hors de l'arène (`arenaFallback` > 0), mémoire
