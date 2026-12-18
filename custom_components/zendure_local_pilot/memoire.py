@@ -43,9 +43,20 @@ PLAUSIBLE_MIN, PLAUSIBLE_MAX = 0.4, 1.3
 # les 60 s). Lecture − uptime oscille d'une à deux secondes d'une lecture à
 # l'autre (uptimeS tronqué à la seconde, latence variable) : au-delà de cet
 # écart, c'est un nouveau démarrage. L'instant retenu est celui de la
-# première détection, figé ensuite : la dérive de la grille de 3 min est de
-# l'ordre de 2 s par heure, un instant recalculé la noierait dans son bruit.
+# première détection, figé ensuite : les dérives de phase que l'on cherche à
+# suivre (quelques secondes par heure dans les relevés étudiés) se
+# noieraient dans le bruit d'un instant recalculé.
+#
+# Deux limites, connues et assumées :
+# - deux redémarrages séparés de moins de TOLERANCE_DEMARRAGE_S sont
+#   fusionnés en un seul. Pour que ça ne passe pas inaperçu si des rafales
+#   se resserraient, les intervalles détectés sous SEUIL_INTERVALLE_COURT_S
+#   sont exposés en attribut (intervalles_courts) ;
+# - au plus un redémarrage est compté par intervalle entre deux lectures de
+#   l'uptime : Home Assistant arrêté deux heures, cinq redémarrages pendant
+#   ce temps n'en font qu'un.
 TOLERANCE_DEMARRAGE_S = 30
+SEUIL_INTERVALLE_COURT_S = 60
 REDEMARRAGES_MAX = 200
 
 
@@ -234,6 +245,10 @@ class Memoire:
         L'instant conservé est celui de la première détection ; il n'est
         jamais réécrit par les lectures suivantes du même démarrage. La
         comparaison, elle, se fait avec la lecture précédente.
+
+        Limites (voir TOLERANCE_DEMARRAGE_S) : deux redémarrages à moins de
+        30 s l'un de l'autre n'en font qu'un, et plusieurs redémarrages entre
+        deux lectures de l'uptime n'en font qu'un aussi.
         """
         console = getattr(donnees, "console", None) or {}
         lues = getattr(donnees, "console_lue_a", None) or {}
@@ -259,10 +274,19 @@ class Memoire:
         self.redemarrages_jour += 1
         self.redemarrages_total += 1
 
+    def _ecarts_redemarrages(self) -> list[float]:
+        instants = sorted(self.redemarrages)
+        return [b - a for a, b in zip(instants, instants[1:])]
+
+    def intervalles_courts(self, seuil: float = SEUIL_INTERVALLE_COURT_S) -> list[float]:
+        """Intervalles détectés sous `seuil` secondes, parmi les redémarrages
+        gardés. Non vide : des rafales se resserrent vers la tolérance de
+        fusion, et une partie peut déjà échapper au compte."""
+        return [round(e, 1) for e in self._ecarts_redemarrages() if e < seuil]
+
     def ecart_median_redemarrages(self) -> float | None:
         """Écart médian entre redémarrages consécutifs connus, en minutes."""
-        instants = sorted(self.redemarrages)
-        ecarts = sorted(b - a for a, b in zip(instants, instants[1:]))
+        ecarts = sorted(self._ecarts_redemarrages())
         if not ecarts:
             return None
         milieu = len(ecarts) // 2

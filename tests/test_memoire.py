@@ -376,6 +376,92 @@ def test_derive_de_l_horloge_sans_faux_redemarrage():
 TOLERANCE = memoire.TOLERANCE_DEMARRAGE_S
 
 
+# Fixture : heures des 32 redémarrages spontanés relevés la nuit du 17 au
+# 18/12/2026 (heure de Paris), à la minute près. Les secondes ne sont pas
+# connues pour tous : elles sont mises à 0, sans rien supposer.
+#
+# Pour mémoire, sans valeur de preuve ici : sur ces relevés, 30 des 32
+# minutes ont le même reste modulo 3 (03:21 et 03:37 font exception), d'où
+# l'hypothèse d'une minuterie de 3 min étudiée par ailleurs. Les tests
+# ci-dessous ne vérifient que le comportement du code sur ces instants.
+NUIT_17_18 = (
+    "00:17", "00:35", "00:41", "00:47", "00:50", "01:02", "01:05", "01:50", "01:53",
+    "02:35", "02:38", "03:02", "03:21", "03:37", "03:53", "04:02", "04:05", "04:26",
+    "05:05", "05:14", "05:53", "06:05", "06:17", "06:26", "06:35", "06:47", "07:08",
+    "07:23", "08:29", "08:47", "08:50", "08:53",
+)
+PARIS = timezone(timedelta(hours=1))
+
+
+def _instants_nuit():
+    instants = []
+    for hm in NUIT_17_18:
+        h, mn = map(int, hm.split(":"))
+        instants.append(datetime(2026, 12, 18, h, mn, 0, tzinfo=PARIS).timestamp())
+    return instants
+
+
+def _rejouer_uptime(m, demarrages, debut, fin, pas=60.0, decalage=17.3):
+    """Sondages réguliers de l'uptime : à chaque lecture, l'uptime est celui
+    du dernier démarrage réel passé, tronqué à la seconde."""
+    t = debut + decalage
+    while t <= fin:
+        dernier = max(x for x in demarrages if x <= t)
+        m.mettre_a_jour(ReleveConsole(int(t - dernier), t),
+                        datetime.fromtimestamp(t, timezone.utc))
+        t += pas
+
+
+def test_nuit_reelle_rejouee_chaque_redemarrage_compte_une_fois():
+    reels = _instants_nuit()
+    reference = datetime(2026, 12, 17, 23, 29, 0, tzinfo=PARIS).timestamp()
+    m = memoire.Memoire()
+    _rejouer_uptime(m, [reference] + reels, reference + 600, reels[-1] + 600)
+    # Le démarrage de 23:29 sert de référence, les 32 suivants sont comptés
+    assert m.redemarrages_total == 32 and len(m.redemarrages) == 32
+    # Chaque instant stocké est le vrai, à la troncature de l'uptime près
+    for stocke, reel in zip(m.redemarrages, reels):
+        assert 0 <= stocke - reel <= 1, (stocke, reel)
+    # Statistiques : même calcul fait indépendamment sur la fixture
+    import statistics
+    ecarts = [b - a for a, b in zip(m.redemarrages, m.redemarrages[1:])]
+    assert m.ecart_median_redemarrages() == round(statistics.median(ecarts) / 60, 1)
+    assert m.intervalles_courts() == [round(e, 1) for e in ecarts if e < 60]
+
+
+def test_limite_deux_redemarrages_a_moins_de_30_s_fusionnes():
+    """Limite documentée : sous la tolérance, deux redémarrages n'en font qu'un."""
+    t0 = T0.timestamp()
+    m = memoire.Memoire()
+    m.mettre_a_jour(ReleveConsole(5000, t0), T0)
+    premier = t0 + 1000
+    m.mettre_a_jour(ReleveConsole(20, premier + 20), T0)
+    m.mettre_a_jour(ReleveConsole(55, premier + 25 + 55), T0)   # redémarré 25 s après
+    assert m.redemarrages_total == 1 and m.intervalles_courts() == []
+    # À 31 s : deux redémarrages, et l'intervalle court est signalé
+    m2 = memoire.Memoire()
+    m2.mettre_a_jour(ReleveConsole(5000, t0), T0)
+    m2.mettre_a_jour(ReleveConsole(20, premier + 20), T0)
+    m2.mettre_a_jour(ReleveConsole(50, premier + 31 + 50), T0)
+    assert m2.redemarrages_total == 2
+    assert m2.intervalles_courts() == [31.0]
+    assert m2.intervalles_courts(seuil=30) == []
+
+
+def test_limite_un_seul_redemarrage_par_intervalle_de_sondage():
+    """Limite documentée : Home Assistant arrêté 2 h, 5 redémarrages pendant
+    ce temps, un seul est vu (le dernier)."""
+    t0 = T0.timestamp()
+    m = memoire.Memoire()
+    m.mettre_a_jour(ReleveConsole(5000, t0), T0)
+    pendant = [t0 + 600 + 1200 * k for k in range(5)]
+    reprise = t0 + 7200
+    m.mettre_a_jour(ReleveConsole(int(reprise - pendant[-1]), reprise),
+                    T0 + timedelta(hours=2))
+    assert m.redemarrages_total == 1
+    assert m.redemarrages == [pendant[-1]]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     echecs = 0

@@ -328,7 +328,7 @@ def phase_demarrage(d: Donnees) -> int | None:
 
 def ecart_phase_mediane(d: Donnees, nombre: int = 20) -> int | None:
     """Écart (s) entre la phase du dernier redémarrage et la phase médiane
-    des `nombre` redémarrages précédents, sur le cercle de 180 s (−90 à +90).
+    des `nombre` redémarrages précédents, sur le cercle de 180 s (−89 à +90).
 
     Proche de 0 : le démarrage tombe sur la grille habituelle. Un écart qui
     se maintient après un saut : la minuterie a été réancrée.
@@ -365,6 +365,10 @@ def attributs_redemarrages(m: Memoire | None) -> dict[str, Any]:
         if m.redemarrages else None,
         "depuis_installation": m.redemarrages_total,
         "ecart_median_min": m.ecart_median_redemarrages(),
+        # Intervalles détectés sous 60 s (en s) : sous 30 s, deux redémarrages
+        # sont fusionnés. Une liste qui se remplit dit que le compte risque
+        # d'être sous-estimé.
+        "intervalles_sous_60s": m.intervalles_courts(),
     }
 
 
@@ -920,7 +924,10 @@ CAPTEURS: tuple[DescriptionCapteur, ...] = (
     ),
     # Redémarrages du module réseau, repérés à chaque lecture de l'uptime :
     # tous, et pas seulement ceux qu'un sondage de HA attrape (environ un
-    # sur cinq rend la batterie « indisponible »).
+    # sur cinq rend la batterie « indisponible »). Limites : deux
+    # redémarrages à moins de 30 s n'en font qu'un (intervalles_sous_60s les
+    # rend visibles) ; plusieurs entre deux lectures de l'uptime (HA arrêté)
+    # n'en font qu'un.
     _memo("redemarrages_jour", "batterie redémarrages jour",
           lambda m: m.redemarrages_jour,
           state_class=SensorStateClass.TOTAL_INCREASING, icon="mdi:restart-alert",

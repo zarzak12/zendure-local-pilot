@@ -294,10 +294,22 @@ dérive de quelques secondes par heure.
 `phase_demarrage` place le dernier redémarrage détecté dans un cycle de
 180 s. Il reste indisponible tant qu'aucun n'a été vu : le démarrage en
 cours à l'installation sert de référence et n'est pas compté. Sur un
-historique, des redémarrages spontanés qui tombent sur une même phase
-désignent une minuterie interne ; un redémarrage provoqué (bouton,
-application) tombe n'importe où. L'attribut `ecart_a_la_mediane_s` compare
-la phase aux 20 redémarrages précédents.
+historique, des redémarrages spontanés qui tomberaient régulièrement sur
+une même phase pointeraient vers une minuterie interne, alors qu'un
+redémarrage provoqué (bouton, application) n'a pas de raison d'y tomber.
+L'attribut `ecart_a_la_mediane_s` compare la phase aux 20 redémarrages
+précédents.
+
+Deux limites du compte :
+
+- **Deux redémarrages à moins de 30 s l'un de l'autre n'en font qu'un.**
+  Les écarts relevés jusqu'ici sont bien plus longs. Pour qu'un
+  resserrement ne passe pas inaperçu, l'attribut `intervalles_sous_60s` de
+  `redemarrages_jour` liste les intervalles détectés sous 60 s : s'il se
+  remplit, le compte risque d'être sous-estimé.
+- **Au plus un redémarrage est compté entre deux lectures de l'uptime**
+  (une par minute). Si Home Assistant est arrêté deux heures, cinq
+  redémarrages pendant ce temps n'en font qu'un.
 
 **Registre d'énergie.** `plan_energie_actif` reprend `planRunning`
 (raison et horloge en attributs) ; `registre_en_attente` compte les lots

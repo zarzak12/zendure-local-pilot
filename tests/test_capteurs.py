@@ -1542,57 +1542,34 @@ def test_phase_figee_malgre_la_latence_des_sondages():
     assert abs(m.redemarrages[0] - demarrage) < 2.5
 
 
-# Redémarrages spontanés de la nuit du 17 au 18/12/2026 (heure de Paris), à
-# la minute près, tels que relevés. Les secondes sont reconstituées à partir
-# des phases mesurées : 148 s à 00:17, 174 s à 08:53:54 (dérive linéaire).
-# 03:21 et 03:37 tombent hors de la grille ; leurs secondes sont inconnues.
-NUIT_17_18 = (
-    "00:17", "00:35", "00:41", "00:47", "00:50", "01:02", "01:05", "01:50", "01:53",
-    "02:35", "02:38", "03:02", "03:21", "03:37", "03:53", "04:02", "04:05", "04:26",
-    "05:05", "05:14", "05:53", "06:05", "06:17", "06:26", "06:35", "06:47", "07:08",
-    "07:23", "08:29", "08:47", "08:50", "08:53",
-)
-HORS_GRILLE = ("03:21", "03:37")
-
-
-def _instants_nuit():
-    from datetime import datetime, timedelta, timezone
-    paris = timezone(timedelta(hours=1))
-    debut, fin = 17, 8 * 60 + 53            # minutes du jour
-    instants = []
-    for hm in NUIT_17_18:
-        h, mn = map(int, hm.split(":"))
-        minute = h * 60 + mn
-        phase = 148 + 26 * (minute - debut) / (fin - debut)
-        seconde = 30 if hm in HORS_GRILLE else int(phase) - 120
-        instants.append(datetime(2026, 12, 18, h, mn, seconde, tzinfo=paris).timestamp())
-    return instants
-
-
-def test_grille_de_trois_minutes_sur_la_nuit_reelle():
-    instants = _instants_nuit()
-    calculs = sys.modules["zlp.calculs"]
-    # 30 redémarrages sur 32 dans la même minute du cycle de 3 min
-    sur_grille = [t for t in instants if 120 <= calculs.phase_cycle(t) < 180]
-    assert len(sur_grille) == 30
-    assert calculs.phase_cycle(instants[-1]) == 174
+def test_ecart_a_la_mediane_sur_le_cercle():
+    """Comportement du calcul seulement : phases synthétiques choisies pour
+    le test, aucune affirmation sur les redémarrages réels."""
     d = _avec_console()
     d.memoire = _memoire_neuve()
-    for j in range(5, len(instants)):
-        d.memoire.redemarrages = instants[:j + 1]
-        ecart = capteurs.attributs_phase(d)["ecart_a_la_mediane_s"]
-        if NUIT_17_18[j] in HORS_GRILLE:
-            assert abs(ecart) > 30, (NUIT_17_18[j], ecart)
-        else:
-            assert abs(ecart) <= 15, (NUIT_17_18[j], ecart)
-    # Écart médian entre redémarrages de la nuit : un quart d'heure environ
-    d.memoire.redemarrages = instants
-    d.memoire.redemarrages_total = len(instants)
-    jour = next(x for x in capteurs.CAPTEURS if x.key == "redemarrages_jour")
-    attributs = jour.attributs(d)
-    assert attributs["depuis_installation"] == 32
-    assert 9 <= attributs["ecart_median_min"] <= 18
-    assert attributs["dernier"].startswith("2026-12-18T07:53:54")
+    base = 1797552000.0                 # instant de phase 0 (multiple de 180)
+
+    def instants(*phases, cycle_depart=0):
+        return [base + 180 * (cycle_depart + k) + p for k, p in enumerate(phases)]
+
+    # Un seul redémarrage : rien à comparer
+    d.memoire.redemarrages = instants(10)
+    assert capteurs.attributs_phase(d)["ecart_a_la_mediane_s"] is None
+    # Précédents de part et d'autre de 0 (170, 175, 178, 2, 5) : la médiane
+    # circulaire est 178, pas 5 ni 90. Nouveau à 10 → 12 s après.
+    d.memoire.redemarrages = instants(170, 175, 178, 2, 5, 10)
+    assert capteurs.phase_demarrage(d) == 10
+    assert capteurs.attributs_phase(d)["ecart_a_la_mediane_s"] == 12
+    # Nouveau à 100 → 78 s avant la médiane (le plus court chemin sur le cercle)
+    d.memoire.redemarrages = instants(170, 175, 178, 2, 5, 100)
+    assert capteurs.attributs_phase(d)["ecart_a_la_mediane_s"] == -78
+    # Seuls les 20 précédents comptent : 30 anciens à 90 s n'y changent rien
+    anciens = instants(*([90] * 30))
+    d.memoire.redemarrages = anciens + instants(*([40] * 20 + [45]), cycle_depart=100)
+    assert capteurs.attributs_phase(d)["ecart_a_la_mediane_s"] == 5
+    # Écart de 90 s pile : borne du cercle, compté +90 (plage −89 à +90)
+    d.memoire.redemarrages = instants(0, 0, 0, 90)
+    assert capteurs.attributs_phase(d)["ecart_a_la_mediane_s"] == 90
 
 
 # Passeport relevé 2 min après un redémarrage (17/12/2026, BMS 1.0.51) : les
@@ -1727,6 +1704,20 @@ def test_bloc_ticket_du_passeport_non_alimente():
     d.passeports_vides, d.memoire = {}, None
     ticket = diagnostics.diagnostics_depuis(d, LU_A)["ticket_passeport"]
     assert ticket[2].endswith("unknown") and "since unknown" in ticket[4]
+
+
+def test_attribut_des_intervalles_courts():
+    """La limite de fusion sous 30 s est visible dans les données."""
+    d = _avec_console()
+    d.memoire = _memoire_neuve()
+    b = 1797552000.0
+    d.memoire.redemarrages = [b, b + 45, b + 400, b + 431.5]
+    d.memoire.redemarrages_total = 4
+    jour = next(x for x in capteurs.CAPTEURS if x.key == "redemarrages_jour")
+    attributs = jour.attributs(d)
+    assert attributs["intervalles_sous_60s"] == [45.0, 31.5]
+    d.memoire.redemarrages = [b, b + 180, b + 400]
+    assert jour.attributs(d)["intervalles_sous_60s"] == []
 
 
 if __name__ == "__main__":
