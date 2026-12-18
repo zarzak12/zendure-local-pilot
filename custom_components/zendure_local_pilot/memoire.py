@@ -13,6 +13,7 @@ le confie au stockage de Home Assistant, et rien n'est perdu au redémarrage.
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .calculs import (
@@ -40,12 +41,34 @@ DELTA_SOC_SANTE = 25
 PLAUSIBLE_MIN, PLAUSIBLE_MAX = 0.4, 1.3
 
 # Redémarrages du module réseau, d'après l'uptime de Sys.GetStatus (lu toutes
-# les 60 s). Lecture − uptime oscille d'une à deux secondes d'une lecture à
-# l'autre (uptimeS tronqué à la seconde, latence variable) : au-delà de cet
-# écart, c'est un nouveau démarrage. L'instant retenu est celui de la
-# première détection, figé ensuite : les dérives de phase que l'on cherche à
-# suivre (quelques secondes par heure dans les relevés étudiés) se
-# noieraient dans le bruit d'un instant recalculé.
+# les 60 s).
+#
+# Détection. Dans une même session de Home Assistant, on compare la
+# progression de l'uptime au temps écoulé mesuré par l'horloge MONOTONE du
+# système : redémarrage si l'uptime a moins avancé que ce temps, à
+# TOLERANCE_DEMARRAGE_S près. L'heure murale n'intervient pas : un saut
+# d'horloge (synchronisation NTP d'une machine sans horloge sauvegardée,
+# heure corrigée à la main) ne fabrique aucun redémarrage. Pour la première
+# lecture d'une session (l'horloge monotone repart avec Home Assistant), on
+# compare l'instant de démarrage (heure murale − uptime) au dernier connu,
+# sauvegardé : c'est ainsi qu'un redémarrage survenu pendant un arrêt de HA
+# est vu au retour.
+#
+# Instant. L'horodatage de lecture est l'ARRIVÉE de la réponse : l'uptime a
+# été mesuré par la batterie entre l'envoi et l'arrivée, donc le vrai
+# démarrage est compris entre (instant − durée de la requête − 1 s, uptime
+# tronqué) et l'instant retenu. La durée de la requête est gardée avec chaque
+# redémarrage : c'est l'incertitude de sa phase, explicite. L'instant retenu
+# est celui de la première détection, figé ensuite.
+#
+# Sauts d'horloge. Écart entre le temps écoulé à l'heure murale et à
+# l'horloge monotone entre deux lectures, au-delà de SEUIL_SAUT_HORLOGE_S.
+# Journalisés : les instants figés de part et d'autre d'un saut ne sont plus
+# sur le même référentiel, et l'analyse de phase doit pouvoir les écarter
+# au lieu de les prendre pour un réancrage de la minuterie de la batterie.
+# Cas attendu, pas une anomalie : un démarrage à froid d'un Raspberry Pi
+# sans pile RTC repart avec une heure périmée que NTP corrige peu après, ce
+# qui produit un saut à chaque fois. Un redémarrage de HA conserve l'heure.
 #
 # Deux limites, connues et assumées :
 # - deux redémarrages séparés de moins de TOLERANCE_DEMARRAGE_S sont
@@ -54,20 +77,28 @@ PLAUSIBLE_MIN, PLAUSIBLE_MAX = 0.4, 1.3
 #   sont exposés en attribut (intervalles_courts) ;
 # - au plus un redémarrage est compté par intervalle entre deux lectures de
 #   l'uptime : Home Assistant arrêté deux heures, cinq redémarrages pendant
-#   ce temps n'en font qu'un.
+#   ce temps n'en font qu'un. Et si l'heure murale saute pendant que HA est
+#   arrêté, la première lecture au retour peut se tromper (aucune horloge
+#   monotone ne couvre l'arrêt).
 TOLERANCE_DEMARRAGE_S = 30
 SEUIL_INTERVALLE_COURT_S = 60
-# Gigue mesurée : les GIGUES_GARDEES plus grands écarts entre deux instants
-# de démarrage recalculés successifs sans redémarrage détecté. C'est le
-# plancher de bruit réel de la mesure, observé plutôt que supposé : il dira de
-# combien la tolérance de 30 s pourrait être resserrée. Plusieurs valeurs et
-# non un maximum : un vrai redémarrage fusionné (moins de 30 s) y ferait une
-# valeur isolée, repérable à côté des autres ; un maximum seul la cacherait et
-# justifierait à tort de garder la tolérance large. Seules comptent deux
-# lectures à moins de ECART_GIGUE_MAX_S d'intervalle, dans la même session de
-# Home Assistant : après une coupure, l'écart mêlerait la dérive de l'horloge.
-ECART_GIGUE_MAX_S = 600
-GIGUES_GARDEES = 5
+SEUIL_SAUT_HORLOGE_S = 2.0
+SAUTS_GARDES = 20
+# Deux mesures distinctes, chacune sous son nom :
+# - latence : durée de la requête Sys.GetStatus, de l'envoi à la réponse ;
+# - variation : écart entre deux instants de démarrage recalculés successifs
+#   sans redémarrage détecté. La batterie mesure son uptime à un moment de
+#   la requête. La lecture étant datée à l'arrivée, l'attente AVANT cette
+#   mesure disparaît de la variation ; restent la troncature de l'uptime
+#   (1 s) et l'attente APRÈS la mesure. Une variation durablement au-dessus
+#   de 1 s dit donc que la batterie tarde à répondre après avoir mesuré :
+#   c'est un comportement du firmware, pas un défaut de l'instrumentation.
+# Les VALEURS_GARDEES plus grandes de chacune, et non un maximum : une valeur
+# isolée (variation : redémarrage fusionné de moins de 30 s ; latence :
+# batterie saturée) reste visible à côté des autres. La variation ne compte
+# qu'entre deux lectures à moins de ECART_VARIATION_MAX_S d'intervalle.
+ECART_VARIATION_MAX_S = 600
+VALEURS_GARDEES = 5
 REDEMARRAGES_MAX = 200
 
 # Cumuls du registre d'énergie (Energy.GetLedger) qui reculent : chaque recul
@@ -77,21 +108,36 @@ REDEMARRAGES_MAX = 200
 RECULS_GARDES = 50
 
 
-def _cumul_canal(canal: dict[str, Any]) -> tuple[int, str] | None:
-    """Cumul d'un canal du registre en W·ms, avec sa source.
+UNITES_REGISTRE = (("valueMs", 1), ("wattMinutes", 60000))
 
-    Les deux champs sont des chaînes (au-delà de 2^32). valueMs est préféré :
-    wattMinutes, tronqué à la minute, cacherait un recul de moins de 1 W·min.
+
+def _entier_exact(valeur: Any) -> int | None:
+    """Entier lu sans perte : chaîne de chiffres, nombre JSON, « 123.0 » ou
+    « 1.5e10 ». Decimal et non float : les W·ms dépassent vite 2^53, au-delà
+    duquel un float n'est plus exact. None si illisible ou non entier."""
+    if valeur is None or isinstance(valeur, bool):
+        return None
+    try:
+        d = Decimal(str(valeur).strip())
+    except InvalidOperation:
+        return None
+    if not d.is_finite() or d != d.to_integral_value():
+        return None
+    return int(d)
+
+
+def _cumuls_canal(canal: dict[str, Any]) -> dict[str, int]:
+    """Cumuls lisibles d'un canal du registre, en W·ms, par unité d'origine.
+
+    valueMs est préféré pour comparer : wattMinutes, tronqué à la minute,
+    cacherait un recul de moins de 1 W·min.
     """
-    for champ, facteur in (("valueMs", 1), ("wattMinutes", 60000)):
-        valeur = canal.get(champ)
-        if valeur is None or isinstance(valeur, bool):
-            continue
-        try:
-            return int(str(valeur)) * facteur, champ
-        except ValueError:
-            continue
-    return None
+    cumuls = {}
+    for champ, facteur in UNITES_REGISTRE:
+        n = _entier_exact(canal.get(champ))
+        if n is not None:
+            cumuls[champ] = n * facteur
+    return cumuls
 
 
 def _f(source: dict[str, Any], cle: str) -> float:
@@ -143,6 +189,10 @@ class Memoire:
         # dixième, pas arrondis à la minute : la phase dans le cycle de 3 min
         # en dépend), chacun figé à sa première détection.
         self.redemarrages: list[float] = []
+        # Durée (s) de la requête qui a détecté chacun, même ordre : le vrai
+        # instant est entre (instant − durée − 1 s) et l'instant retenu.
+        # None : durée inconnue.
+        self.redemarrages_duree_s: list[float | None] = []
         self.redemarrages_jour = 0
         self.redemarrages_total = 0
         # Démarrage en cours, figé à sa première observation (référence ou
@@ -152,14 +202,22 @@ class Memoire:
         # à comparer deux lectures consécutives : la dérive de l'horloge de la
         # batterie ne s'accumule pas sur une longue durée de fonctionnement.
         self.demarrage_lu: float | None = None
-        # Plus grands écarts observés entre deux instants recalculés
+        # Plus grandes variations observées entre deux instants recalculés
         # successifs sans redémarrage (s, du plus grand au plus petit), et
-        # nombre de comparaisons qui les ont mesurés.
-        self.gigues_max: list[float] = []
-        self.gigue_mesures = 0
-        # Registre d'énergie : dernier cumul vu par canal ([valeur en W·ms,
-        # source « valueMs » ou « wattMinutes »]), dernière séquence, reculs.
-        self.cumuls_registre: dict[str, list[Any]] = {}
+        # nombre de comparaisons qui les ont mesurées.
+        self.variations_max: list[float] = []
+        self.variation_mesures = 0
+        # Plus grandes latences de Sys.GetStatus (s), et nombre de mesures.
+        self.latences_max: list[float] = []
+        self.latence_mesures = 0
+        # Sauts de l'heure murale détectés : [{"instant", "saut_s"}].
+        self.sauts_horloge: list[dict[str, float]] = []
+        self.sauts_horloge_total = 0
+        # Registre d'énergie : derniers cumuls vus par canal et par unité
+        # ({"valueMs": W·ms, "wattMinutes": W·ms}), dernière séquence, reculs.
+        # Une base par unité : une lecture sans valueMs ne remet pas à zéro
+        # la comparaison en valueMs.
+        self.cumuls_registre: dict[str, dict[str, int]] = {}
         self.sequence_registre: int | None = None
         self.reculs_registre: list[dict[str, Any]] = []
         self.reculs_registre_total = 0
@@ -171,6 +229,9 @@ class Memoire:
         self._etat_prec: str | None = None
         self._ac_mode_prec: int | None = None
         self._uptime_lu_a: float | None = None
+        self._uptime_prec: float | None = None
+        self._uptime_mono: float | None = None
+        self.derniere_latence_s: float | None = None
         self._registre_lu_a: float | None = None
 
     # -- persistance ---------------------------------------------------------
@@ -180,8 +241,10 @@ class Memoire:
                "zero_soutirage_s",
                "rendement_charge", "rendement_decharge", "seaux_charge", "seaux_decharge",
                "derniere_calibration", "packs", "amorcee",
-               "redemarrages", "redemarrages_jour", "redemarrages_total", "dernier_demarrage",
-               "demarrage_lu", "gigues_max", "gigue_mesures",
+               "redemarrages", "redemarrages_duree_s", "redemarrages_jour",
+               "redemarrages_total", "dernier_demarrage", "demarrage_lu",
+               "variations_max", "variation_mesures", "latences_max", "latence_mesures",
+               "sauts_horloge", "sauts_horloge_total",
                "cumuls_registre", "sequence_registre", "reculs_registre",
                "reculs_registre_total")
 
@@ -196,6 +259,16 @@ class Memoire:
                 setattr(m, cle, donnees[cle])
         while len(m.packs) < NB_PACKS_MAX:
             m.packs.append(_pack_neuf())
+        # Durées alignées sur les instants, quoi que contienne la sauvegarde.
+        n = len(m.redemarrages)
+        durees = [None] * n + list(m.redemarrages_duree_s)
+        m.redemarrages_duree_s = durees[len(durees) - n:]
+        # Ancien format du registre : [valeur, unité].
+        for nom, base in list(m.cumuls_registre.items()):
+            if isinstance(base, list) and len(base) == 2:
+                m.cumuls_registre[nom] = {str(base[1]): base[0]}
+            elif not isinstance(base, dict):
+                del m.cumuls_registre[nom]
         return m
 
     def amorcer(self, valeurs: dict[str, Any]) -> list[str]:
@@ -281,78 +354,116 @@ class Memoire:
 
     def _redemarrages(self, donnees) -> None:
         """Repère un redémarrage du module réseau à chaque nouvelle lecture
-        de Sys.GetStatus.
+        de Sys.GetStatus (voir TOLERANCE_DEMARRAGE_S pour la méthode et ses
+        limites).
 
-        On compare l'instant de démarrage (lecture − uptime) au précédent,
-        plutôt que de guetter une baisse de l'uptime : après une longue
-        coupure (HA arrêté, batterie muette), l'uptime peut avoir dépassé sa
-        valeur d'avant tout en venant d'un nouveau démarrage. Le tout premier
-        démarrage connu sert de référence : ce n'est pas un redémarrage
-        constaté. Une réponse gardée en cache (batterie muette) n'est pas
-        relue : son horodatage ne change pas.
-
-        L'instant conservé est celui de la première détection ; il n'est
-        jamais réécrit par les lectures suivantes du même démarrage. La
-        comparaison, elle, se fait avec la lecture précédente.
-
-        Limites (voir TOLERANCE_DEMARRAGE_S) : deux redémarrages à moins de
-        30 s l'un de l'autre n'en font qu'un, et plusieurs redémarrages entre
-        deux lectures de l'uptime n'en font qu'un aussi.
+        Le tout premier démarrage connu sert de référence : ce n'est pas un
+        redémarrage constaté. Une réponse gardée en cache (batterie muette)
+        n'est pas relue : son horodatage ne change pas. L'instant conservé est
+        celui de la première détection ; il n'est jamais réécrit par les
+        lectures suivantes du même démarrage.
         """
         console = getattr(donnees, "console", None) or {}
-        lues = getattr(donnees, "console_lue_a", None) or {}
         statut = console.get("Sys.GetStatus") or {}
         uptime = statut.get("uptimeS")
-        lu_a = lues.get("Sys.GetStatus")
+        lu_a = (getattr(donnees, "console_lue_a", None) or {}).get("Sys.GetStatus")
         if isinstance(uptime, bool) or _nombre(uptime) is None or _nombre(lu_a) is None:
             return
         if lu_a == self._uptime_lu_a:
             return
-        lu_precedent = self._uptime_lu_a
-        self._uptime_lu_a = lu_a
-        demarrage = round(float(lu_a) - float(uptime), 1)
+        mono = _nombre((getattr(donnees, "console_lue_mono", None) or {}).get("Sys.GetStatus"))
+        duree = _nombre((getattr(donnees, "console_duree_s", None) or {}).get("Sys.GetStatus"))
+        uptime, lu_a = float(uptime), float(lu_a)
+        lu_prec, uptime_prec, mono_prec = self._uptime_lu_a, self._uptime_prec, self._uptime_mono
+        self._uptime_lu_a, self._uptime_prec, self._uptime_mono = lu_a, uptime, mono
+        if duree is not None:
+            self._mesurer_latence(duree)
+
+        demarrage = round(lu_a - uptime, 1)
         precedent = self.demarrage_lu
         self.demarrage_lu = demarrage
         if precedent is None:
             self.dernier_demarrage = demarrage
             return
-        ecart = demarrage - precedent
+        if mono is not None and mono_prec is not None and uptime_prec is not None:
+            # Même session : horloge monotone, insensible à l'heure murale.
+            ecoule = mono - mono_prec
+            ecart = ecoule - (uptime - uptime_prec)
+            self._detecter_saut(lu_a, (lu_a - float(lu_prec)) - ecoule)
+        else:
+            # Première lecture de la session : seule l'heure murale relie
+            # cette lecture à la précédente.
+            ecoule = None if lu_prec is None else lu_a - float(lu_prec)
+            ecart = demarrage - precedent
         if ecart <= TOLERANCE_DEMARRAGE_S:
-            self._mesurer_gigue(ecart, lu_a, lu_precedent)
+            self._mesurer_variation(ecart, ecoule)
             return
         self.dernier_demarrage = demarrage
         self.redemarrages.append(demarrage)
+        self.redemarrages_duree_s.append(None if duree is None else round(duree, 2))
         del self.redemarrages[:-REDEMARRAGES_MAX]
+        del self.redemarrages_duree_s[:-REDEMARRAGES_MAX]
         self.redemarrages_jour += 1
         self.redemarrages_total += 1
 
-    @property
-    def gigue_max_s(self) -> float | None:
-        return self.gigues_max[0] if self.gigues_max else None
+    def _detecter_saut(self, instant: float, saut: float) -> None:
+        if abs(saut) <= SEUIL_SAUT_HORLOGE_S:
+            return
+        self.sauts_horloge.append({"instant": instant, "saut_s": round(saut, 1)})
+        del self.sauts_horloge[:-SAUTS_GARDES]
+        self.sauts_horloge_total += 1
 
-    def _mesurer_gigue(self, ecart: float, lu_a: float, lu_precedent: float | None) -> None:
-        """Retient les plus grands écarts sans redémarrage, en valeur absolue.
+    @property
+    def variation_max_s(self) -> float | None:
+        return self.variations_max[0] if self.variations_max else None
+
+    @property
+    def latence_max_s(self) -> float | None:
+        return self.latences_max[0] if self.latences_max else None
+
+    @staticmethod
+    def _garder(valeurs: list[float], valeur: float) -> list[float]:
+        return sorted(valeurs + [valeur], reverse=True)[:VALEURS_GARDEES]
+
+    def _mesurer_variation(self, ecart: float, ecoule: float | None) -> None:
+        """Retient les plus grandes variations sans redémarrage, en valeur
+        absolue.
+
+        Ce qu'elle mesure (voir VALEURS_GARDEES) : la troncature de l'uptime
+        et l'attente de la batterie APRÈS avoir mesuré son uptime, pas celle
+        d'avant. Au-dessus de 1 s durablement : comportement du firmware.
 
         Ignoré si la lecture précédente n'est pas de cette session ou date de
-        plus de ECART_GIGUE_MAX_S, et si l'écart dépasse la tolérance (heure
-        de Home Assistant reculée : ce n'est pas du bruit de mesure).
+        plus de ECART_VARIATION_MAX_S, et si l'écart dépasse la tolérance
+        (uptime qui avance plus vite que le temps : ce n'est pas du bruit).
         """
-        if lu_precedent is None or float(lu_a) - float(lu_precedent) > ECART_GIGUE_MAX_S:
+        if ecoule is None or ecoule > ECART_VARIATION_MAX_S:
             return
         if abs(ecart) > TOLERANCE_DEMARRAGE_S:
             return
-        self.gigue_mesures += 1
-        self.gigues_max = sorted(self.gigues_max + [round(abs(ecart), 1)],
-                                 reverse=True)[:GIGUES_GARDEES]
+        self.variation_mesures += 1
+        self.variations_max = self._garder(self.variations_max, round(abs(ecart), 1))
+
+    def _mesurer_latence(self, duree: float) -> None:
+        self.derniere_latence_s = round(duree, 2)
+        self.latence_mesures += 1
+        self.latences_max = self._garder(self.latences_max, round(duree, 2))
+
+    def sauts_horloge_entre(self, debut: float, fin: float) -> int:
+        """Sauts d'horloge détectés entre deux instants (horodatages Unix)."""
+        return sum(1 for s in self.sauts_horloge if debut <= s.get("instant", 0) <= fin)
 
     def _reculs_registre(self, donnees) -> None:
         """Relève chaque cumul du registre d'énergie qui recule.
 
-        Seule une nouvelle lecture d'Energy.GetLedger est comparée à la
-        précédente, canal par canal, et seulement dans la même unité :
-        valueMs (W·ms) si la batterie le donne, sinon wattMinutes. Le premier
-        relevé d'un canal sert de référence. Les cumuls sont sauvegardés : un
-        recul survenu pendant un arrêt de Home Assistant est vu au retour.
+        Seule une nouvelle lecture d'Energy.GetLedger est comparée, canal par
+        canal, et toujours dans la même unité : valueMs (W·ms) si la lecture
+        et la base l'ont tous deux, sinon wattMinutes. Chaque unité garde sa
+        propre base : une lecture privée de valueMs est comparée en
+        wattMinutes sans effacer la base en valueMs, qui resservira à la
+        lecture suivante. Le premier relevé d'un canal sert de référence. Les
+        cumuls sont sauvegardés : un recul survenu pendant un arrêt de Home
+        Assistant est vu au retour.
         """
         console = getattr(donnees, "console", None) or {}
         lues = getattr(donnees, "console_lue_a", None) or {}
@@ -367,21 +478,25 @@ class Memoire:
         for canal in registre.get("channels") or []:
             if not isinstance(canal, dict) or not canal.get("name"):
                 continue
-            lu = _cumul_canal(canal)
-            if lu is None:
+            lus = _cumuls_canal(canal)
+            if not lus:
                 continue
             nom = str(canal["name"])
-            avant = self.cumuls_registre.get(nom)
-            self.cumuls_registre[nom] = [lu[0], lu[1]]
-            if avant is None or avant[1] != lu[1] or lu[0] >= avant[0]:
+            bases = self.cumuls_registre.setdefault(nom, {})
+            unite = next((u for u, _ in UNITES_REGISTRE if u in lus and u in bases), None)
+            avant = bases.get(unite) if unite else None
+            apres = lus.get(unite) if unite else None
+            bases.update(lus)
+            if avant is None or apres >= avant:
                 continue
             self.reculs_registre.append({
                 "instant": float(lu_a),
                 "canal": nom,
-                "avant_wh": round(avant[0] / 3.6e6, 3),
-                "apres_wh": round(lu[0] / 3.6e6, 3),
-                "recul_wh": round((avant[0] - lu[0]) / 3.6e6, 3),
-                "a_zero": lu[0] == 0,
+                "unite": unite,
+                "avant_wh": round(avant / 3.6e6, 3),
+                "apres_wh": round(apres / 3.6e6, 3),
+                "recul_wh": round((avant - apres) / 3.6e6, 3),
+                "a_zero": apres == 0,
                 "pret": registre.get("ready"),
                 "sequence_avant": self.sequence_registre,
                 "sequence_apres": sequence,

@@ -22,6 +22,8 @@ docs/CONSOLE_LOCALE.md
 # Pages web servies par la batterie (/ et /energy), gardées comme référence.
 # Code de Zendure, sans licence : ne pas le redistribuer dans ce dépôt MIT.
 docs/reference_console/
+# Consignes locales pour Claude Code (faits tirés des notes ci-dessus).
+CLAUDE.local.md
 
 # --- Python (intégration HACS) ---
 __pycache__/

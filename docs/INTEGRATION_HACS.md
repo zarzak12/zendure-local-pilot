@@ -267,8 +267,11 @@ signale un passeport **retourné mais non alimenté** : les packs et les
 valoir 0 sur une batterie en service, sont toutes à 0. Il signale aussi,
 plus rarement, des packs annoncés par le rapport que `Device.GetPack` ne
 retourne pas, ou des packs sans aucun champ de passeport (non pris en
-charge). `vide_depuis_min` dit depuis combien de minutes le passeport est
-non alimenté.
+charge). Il ne dit rien pendant les 15 minutes qui suivent un démarrage de
+la batterie : le BMS vide alors le passeport et ne le redonne qu'au bout
+d'un moment, c'est l'état normal. `vide_depuis_min` dit depuis combien de
+minutes le passeport est non alimenté. Si le pack disparaît de la réponse,
+la durée repart de zéro à son retour : elle ne couvre jamais une absence.
 
 Pour un ticket chez le fabricant : *Paramètres → Appareils et services →
 Zendure Local Pilot → ⋮ → Télécharger les diagnostics*. Le bloc
@@ -283,22 +286,39 @@ active), au moins un repli hors de l'arène (`arenaFallback` > 0), mémoire
 DMA libre sous 16 Ko (0 est traité comme une valeur absente). Le capteur
 passe à « Problème » dès qu'une des trois est levée ; l'attribut dit laquelle.
 
-**Redémarrages.** Chaque lecture de l'uptime donne l'instant de démarrage
-(lecture − uptime). Un instant qui avance de plus de 30 s est un
-redémarrage : tous sont comptés, pas seulement ceux qui rendent la batterie
-indisponible dans Home Assistant. Les 200 derniers sont gardés.
-L'instant retenu est celui de la première détection, puis il est figé :
-lecture − uptime oscille d'une à deux secondes d'un sondage à l'autre
-(uptime tronqué à la seconde, latence du réseau), ce qui noierait une
-dérive de quelques secondes par heure.
+**Redémarrages.** Entre deux lectures de l'uptime, l'intégration compare
+ce qu'il a avancé au temps réellement écoulé, mesuré par l'horloge
+monotone du système : s'il a avancé de 30 s de moins, la batterie a
+redémarré. Tous sont comptés, pas seulement ceux qui rendent la batterie
+indisponible dans Home Assistant. Les 200 derniers sont gardés. L'heure de
+Home Assistant n'entre pas dans la détection : un saut d'horloge
+(synchronisation NTP d'une machine sans horloge sauvegardée, heure
+corrigée) ne fabrique aucun redémarrage. Seule la première lecture après un
+démarrage de Home Assistant se fonde sur l'heure, faute d'autre repère :
+c'est ce qui permet de voir un redémarrage survenu pendant l'arrêt.
+
+L'instant d'un redémarrage est l'heure d'arrivée de la réponse moins
+l'uptime. La batterie a mesuré son uptime pendant la requête : le vrai
+démarrage se situe entre cet instant moins la durée de la requête (et 1 s
+de troncature) et cet instant. Cette durée est gardée avec chaque
+redémarrage. L'instant retenu est celui de la première détection, puis il
+est figé.
+
 `phase_demarrage` place le dernier redémarrage détecté dans un cycle de
 180 s. Il reste indisponible tant qu'aucun n'a été vu : le démarrage en
 cours à l'installation sert de référence et n'est pas compté. Sur un
 historique, des redémarrages spontanés qui tomberaient régulièrement sur
 une même phase pointeraient vers une minuterie interne, alors qu'un
 redémarrage provoqué (bouton, application) n'a pas de raison d'y tomber.
-L'attribut `ecart_a_la_mediane_s` compare la phase aux 20 redémarrages
-précédents.
+Attributs :
+
+- `ecart_a_la_mediane_s` compare la phase aux 20 redémarrages précédents ;
+- `duree_requete_s` est l'incertitude de la phase : la durée de la requête
+  qui a détecté le redémarrage ;
+- `sauts_horloge_dans_la_comparaison` compte les sauts de l'heure de Home
+  Assistant entre ces redémarrages. S'il n'est pas nul, les instants
+  comparés ne sont pas sur le même référentiel, et un écart de phase peut
+  venir de l'horloge de Home Assistant plutôt que de la batterie.
 
 Deux limites du compte :
 
@@ -309,17 +329,39 @@ Deux limites du compte :
   remplit, le compte risque d'être sous-estimé.
 - **Au plus un redémarrage est compté entre deux lectures de l'uptime**
   (une par minute). Si Home Assistant est arrêté deux heures, cinq
-  redémarrages pendant ce temps n'en font qu'un.
+  redémarrages pendant ce temps n'en font qu'un. Et si l'heure saute
+  pendant cet arrêt, la première lecture au retour peut se tromper.
 
-La tolérance de 30 s n'est pas tirée d'une mesure. Pour qu'elle puisse l'être,
-l'attribut `gigues_plus_grandes_s` relève les cinq plus grands écarts
-observés entre deux instants de démarrage recalculés successivement sans
-redémarrage (lectures à moins de 10 min d'intervalle, dans la même session
-de Home Assistant), `gigue_max_s` le premier d'entre eux, et
-`gigue_mesures` le nombre de comparaisons. Cinq valeurs plutôt qu'une : un
-vrai redémarrage fusionné y apparaîtrait comme une valeur isolée, loin des
-autres, au lieu de gonfler un maximum unique. Après quelques jours, elles
-disent de combien la tolérance pourrait être resserrée.
+La tolérance de 30 s n'est pas tirée d'une mesure. Pour qu'elle puisse
+l'être, `redemarrages_jour` expose deux mesures distinctes, chacune avec
+ses cinq plus grandes valeurs et son nombre de mesures :
+
+- la **latence** (`latence_s`, `latences_plus_longues_s`,
+  `latence_mesures`) : durée des requêtes `Sys.GetStatus` ;
+- la **variation** (`variation_instant_max_s`,
+  `variations_instant_plus_grandes_s`, `variation_mesures`) : écart entre
+  deux instants de démarrage recalculés successivement sans redémarrage
+  (lectures à moins de 10 min d'intervalle, dans la même session de Home
+  Assistant). La lecture étant horodatée à l'arrivée de la réponse, il ne
+  devrait rester que la troncature de l'uptime (1 s). Une variation
+  durablement plus grande serait un autre phénomène.
+
+Cinq valeurs plutôt qu'une : un vrai redémarrage fusionné apparaîtrait dans
+la variation comme une valeur isolée, loin des autres, au lieu de gonfler
+un maximum unique.
+
+Pourquoi la variation dit quelque chose : la batterie mesure son uptime à
+un moment de la requête. L'attente *avant* cette mesure disparaît de la
+variation, puisque la lecture est datée à l'arrivée ; seule l'attente
+*après* la mesure y reste. Une variation durablement au-dessus de 1 s
+signifie donc que la batterie tarde à répondre après avoir mesuré : c'est
+un comportement du firmware, pas un défaut de la mesure.
+
+`sauts_horloge` liste les sauts de l'heure de Home Assistant détectés,
+avec leur ampleur. **Un démarrage à froid d'un Raspberry Pi sans pile RTC
+produit un saut à chaque fois** : le Pi repart avec une heure périmée, que
+NTP corrige dans les secondes qui suivent. Ce n'est pas une anomalie. Un
+simple redémarrage de Home Assistant, lui, conserve l'heure.
 
 **Registre d'énergie.** `plan_energie_actif` reprend `planRunning`, avec en
 attributs la raison telle que la batterie la donne (`raison`) et en clair

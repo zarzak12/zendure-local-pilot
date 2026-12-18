@@ -156,7 +156,18 @@ def message_non_alimente(pack: dict[str, Any]) -> str:
             f"toutes les constantes d'usine à 0")
 
 
-def coherence_packs(pack_num: Any, pack_data: Any) -> str | None:
+# Après un démarrage, le BMS vide le passeport et ne le redonne qu'un moment
+# après (40 min environ, constaté le 17/12/2026 ; encore vide à 43 min le
+# 18/12) : pendant ce délai, un passeport vide ou absent est l'état normal,
+# pas une anomalie. 15 min : assez pour ne pas crier à chaque démarrage (une
+# trentaine par nuit lors des redémarrages en rafale), assez court pour
+# signaler l'anormal. La durée réelle reste donnée par vide_depuis_min et par
+# le bloc ticket.
+DELAI_PASSEPORT_S = 15 * 60
+
+
+def coherence_packs(pack_num: Any, pack_data: Any,
+                    depuis_demarrage_s: float | None = None) -> str | None:
     """Le rapport et Device.GetPack disent-ils la même chose des packs ?
 
     Cas réel (BMS 1.0.51) : les packs sont là, les 43 champs du passeport
@@ -164,8 +175,11 @@ def coherence_packs(pack_num: Any, pack_data: Any) -> str | None:
     packNum (rapport de propriétés) annonce des packs que Device.GetPack ne
     retourne pas, ou des packs sans aucun champ de passeport (non pris en
     charge, comme le dit la console). Chaque anomalie est listée, séparée
-    par « ; ». None : rien à signaler.
+    par « ; ». None : rien à signaler, ou batterie démarrée depuis moins de
+    DELAI_PASSEPORT_S (`depuis_demarrage_s`, None si inconnu : on signale).
     """
+    if depuis_demarrage_s is not None and depuis_demarrage_s < DELAI_PASSEPORT_S:
+        return None
     packs = [p for p in pack_data if isinstance(p, dict)] if isinstance(pack_data, list) else []
     n = nombre(pack_num)
     annonces = int(n) if n is not None else None

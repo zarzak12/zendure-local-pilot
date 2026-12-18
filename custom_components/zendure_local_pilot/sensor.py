@@ -308,6 +308,18 @@ def demarrage_batterie(d: Donnees) -> datetime | None:
     return instant.replace(second=0, microsecond=0)
 
 
+def depuis_demarrage_s(d: Donnees, maintenant: float | None = None) -> float | None:
+    """Temps écoulé depuis le dernier démarrage de la batterie (s), d'après
+    la dernière lecture de l'uptime. None si inconnu."""
+    uptime = d.rpc("Sys.GetStatus").get("uptimeS")
+    lu_a = d.console_lue_a.get("Sys.GetStatus")
+    if isinstance(uptime, bool) or not isinstance(uptime, (int, float)) or lu_a is None:
+        return None
+    if maintenant is None:
+        maintenant = datetime.now(timezone.utc).timestamp()
+    return max(maintenant - lu_a, 0) + uptime
+
+
 def dernier_redemarrage(d: Donnees) -> float | None:
     """Instant du dernier redémarrage détecté (horodatage Unix, au dixième).
 
@@ -346,14 +358,26 @@ def ecart_phase_mediane(d: Donnees, nombre: int = 20) -> int | None:
     return -ecarts[len(ecarts) // 2]
 
 
-def attributs_phase(d: Donnees) -> dict[str, Any]:
+def attributs_phase(d: Donnees, nombre: int = 20) -> dict[str, Any]:
     instant = dernier_redemarrage(d)
     if instant is None:
         return {}
+    m = d.memoire
+    duree = m.redemarrages_duree_s[-1] if m.redemarrages_duree_s else None
+    precedents = m.redemarrages[-nombre - 1:-1]
     return {
         "cycle_s": CYCLE_GRILLE_S,
         "instant": datetime.fromtimestamp(instant, timezone.utc).isoformat(),
-        "ecart_a_la_mediane_s": ecart_phase_mediane(d),
+        # Le vrai démarrage est entre (instant − durée − 1 s) et l'instant :
+        # l'incertitude de la phase, explicite. None : durée inconnue.
+        "duree_requete_s": duree,
+        "ecart_a_la_mediane_s": ecart_phase_mediane(d, nombre),
+        # Sauts de l'heure murale entre le plus ancien des redémarrages
+        # comparés et celui-ci : non nul, la médiane mêle deux référentiels
+        # et l'écart peut venir de l'horloge de Home Assistant, pas de la
+        # batterie.
+        "sauts_horloge_dans_la_comparaison":
+            m.sauts_horloge_entre(min(precedents), instant) if precedents else 0,
     }
 
 
@@ -382,13 +406,25 @@ def attributs_redemarrages(m: Memoire | None) -> dict[str, Any]:
         # sont fusionnés. Une liste qui se remplit dit que le compte risque
         # d'être sous-estimé.
         "intervalles_sous_60s": m.intervalles_courts(),
-        # Plancher de bruit mesuré : les cinq plus grands écarts entre deux
-        # instants de démarrage recalculés successifs sans redémarrage, et le
-        # nombre de comparaisons. Une valeur isolée loin des autres trahit
-        # un redémarrage fusionné plutôt que du bruit. À comparer aux 30 s.
-        "gigue_max_s": m.gigue_max_s,
-        "gigues_plus_grandes_s": list(m.gigues_max),
-        "gigue_mesures": m.gigue_mesures,
+        # Variation : les cinq plus grands écarts entre deux instants de
+        # démarrage recalculés successifs sans redémarrage, et le nombre de
+        # comparaisons. Une valeur isolée loin des autres trahit un
+        # redémarrage fusionné plutôt que du bruit. À comparer aux 30 s.
+        "variation_instant_max_s": m.variation_max_s,
+        "variations_instant_plus_grandes_s": list(m.variations_max),
+        "variation_mesures": m.variation_mesures,
+        # Latence : durée des requêtes Sys.GetStatus (la dernière, les cinq
+        # plus longues, le nombre de mesures).
+        "latence_s": m.derniere_latence_s,
+        "latences_plus_longues_s": list(m.latences_max),
+        "latence_mesures": m.latence_mesures,
+        # Sauts de l'heure de Home Assistant (NTP, correction manuelle) : les
+        # instants de part et d'autre ne sont pas sur le même référentiel.
+        "sauts_horloge": [
+            {**s, "instant": datetime.fromtimestamp(s["instant"], timezone.utc).isoformat()}
+            for s in m.sauts_horloge[-10:]
+        ],
+        "sauts_horloge_total": m.sauts_horloge_total,
     }
 
 
@@ -519,7 +555,8 @@ def attributs_passeport(d: Donnees, i: int) -> dict[str, Any]:
     controles: dict[str, Any] = {"vide_depuis_min": vide_depuis_min(d, i)}
     if "Device.GetPack" in d.console:
         controles["coherence"] = coherence_packs(
-            d.proprietes.get("packNum"), d.rpc("Device.GetPack").get("packData"))
+            d.proprietes.get("packNum"), d.rpc("Device.GetPack").get("packData"),
+            depuis_demarrage_s(d))
     passeport = passeport_pack(d, i)
     if passeport is None:
         return controles

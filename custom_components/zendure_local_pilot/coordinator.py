@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -60,6 +61,12 @@ CONSOLE_A_LIRE: dict[str, int] = {
     "Sys.GetZenconfig": INTERVALLE_VERSIONS,
 }
 
+# Horloges des réponses de la console (remplaçables dans les bancs d'essai).
+# time.time() est l'horodatage que donne dt_util.now().timestamp().
+_horloge_murale = time.time
+_horloge_mono = time.monotonic
+
+
 def retenir_passeports(passeports: dict[str, dict[str, Any]],
                        reponse: dict[str, Any], maintenant: float) -> None:
     """Garde le dernier passeport complet de chaque pack (Device.GetPack).
@@ -79,18 +86,26 @@ def suivre_passeports_vides(vides: dict[str, float],
     « Non alimenté » : champs du passeport présents, constantes d'usine à 0
     (diagnostic.passeport_non_alimente). Un packData vide ou un pack sans
     aucun champ de passeport ne déclenche rien : ce n'est pas ce défaut.
-    Premier relevé d'une série, effacé dès que le passeport revient.
+    Premier relevé d'une série, effacé dès que le passeport revient, et
+    aussi dès que le pack n'est plus listé par un packData non vide (pack
+    retiré ou remplacé) : la durée annoncée ne couvre jamais une absence.
+    Un packData vide n'efface rien : le BMS en renvoie un à chaque démarrage.
     Non sauvegardé : après une relance de Home Assistant, la durée repart
     du premier relevé suivant.
     """
+    presents = set()
     for pack in reponse.get("packData") or []:
         if not isinstance(pack, dict) or not pack.get("sn"):
             continue
         sn = str(pack["sn"])
+        presents.add(sn)
         if passeport_non_alimente(pack):
             vides.setdefault(sn, maintenant)
         else:
             vides.pop(sn, None)
+    if presents:
+        for sn in [s for s in vides if s not in presents]:
+            del vides[sn]
 
 
 # Script du Shelly arrêté depuis ce délai : batterie remise à 0 W.
@@ -110,8 +125,13 @@ class Donnees:
     # Dernières réponses de la console locale, par méthode (« Sys.GetStatus »…).
     # Vide si le firmware n'a pas de console.
     console: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # Instant (horodatage) de chaque réponse : l'uptime n'a de sens qu'avec lui.
+    # Instant (horodatage) d'ARRIVÉE de chaque réponse : l'uptime n'a de sens
+    # qu'avec lui. Le même instant à l'horloge monotone (insensible aux sauts
+    # de l'heure murale), et la durée de la requête : la valeur lue a été
+    # mesurée par la batterie quelque part dans cette durée.
     console_lue_a: dict[str, float] = field(default_factory=dict)
+    console_lue_mono: dict[str, float] = field(default_factory=dict)
+    console_duree_s: dict[str, float] = field(default_factory=dict)
     # Dernier passeport batterie complet de chaque pack, par numéro de série :
     # {"pack": champs de Device.GetPack, "lu_a": horodatage}. Conservé d'un
     # démarrage de la batterie à l'autre, le BMS le vidant un moment.
@@ -218,6 +238,8 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         # absentes de ce firmware (on cesse de les demander), échéances.
         self._console: dict[str, dict[str, Any]] = {}
         self._console_lue_a: dict[str, float] = {}
+        self._console_lue_mono: dict[str, float] = {}
+        self._console_duree_s: dict[str, float] = {}
         self._console_absente: set[str] = set()
         self._console_echeances: dict[str, float] = {}
         self._passeports: dict[str, dict[str, Any]] = {}
@@ -440,6 +462,8 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
             await self._lire_console(dt_util.now().timestamp())
         donnees.console = dict(self._console)
         donnees.console_lue_a = dict(self._console_lue_a)
+        donnees.console_lue_mono = dict(self._console_lue_mono)
+        donnees.console_duree_s = dict(self._console_duree_s)
         donnees.passeports = dict(self._passeports)
         donnees.passeports_vides = dict(self._passeports_vides)
 
@@ -503,12 +527,19 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         Une méthode absente du firmware n'est plus jamais redemandée. Au
         premier délai dépassé, on s'arrête là pour ce relevé : le serveur web
         de la batterie est occupé, inutile d'empiler les demandes.
+
+        `maintenant` ne sert qu'aux échéances. Chaque réponse est horodatée à
+        son arrivée (heure murale et horloge monotone), avec la durée de sa
+        requête : horodater au début de la boucle avancerait l'instant de
+        démarrage calculé de toute l'attente, la plus longue juste après un
+        redémarrage, quand le serveur est le plus lent.
         """
         for methode, intervalle in CONSOLE_A_LIRE.items():
             if methode in self._console_absente:
                 continue
             if maintenant < self._console_echeances.get(methode, 0):
                 continue
+            envoi = _horloge_mono()
             try:
                 reponse = await self.zendure.rpc(methode)
             except MethodeInconnue:
@@ -524,14 +555,17 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
                 attente = INTERVALLE_SONDAGE * 2 if self._console else INTERVALLE_CONSOLE * 5
                 self._console_echeances[methode] = maintenant + attente
                 return
+            arrivee_mono, arrivee = _horloge_mono(), _horloge_murale()
             if methode == "Sys.GetZenconfig":
                 reponse = {"config": lire_zenconfig(reponse.get("text"))}
             self._console[methode] = masquer_secrets(reponse)
-            self._console_lue_a[methode] = maintenant
+            self._console_lue_a[methode] = arrivee
+            self._console_lue_mono[methode] = arrivee_mono
+            self._console_duree_s[methode] = round(arrivee_mono - envoi, 3)
             self._console_echeances[methode] = maintenant + intervalle
             if methode == "Device.GetPack":
-                retenir_passeports(self._passeports, reponse, maintenant)
-                suivre_passeports_vides(self._passeports_vides, reponse, maintenant)
+                retenir_passeports(self._passeports, reponse, arrivee)
+                suivre_passeports_vides(self._passeports_vides, reponse, arrivee)
 
     async def console_appeler(self, methode: str,
                               params: dict[str, Any] | None = None) -> dict[str, Any]:

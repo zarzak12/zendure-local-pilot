@@ -462,62 +462,197 @@ def test_limite_un_seul_redemarrage_par_intervalle_de_sondage():
     assert m.redemarrages == [pendant[-1]]
 
 
-def test_gigue_mesuree_sans_redemarrage():
-    """Plancher de bruit : plus grand écart entre deux instants recalculés
-    successifs sans redémarrage. Mesuré, jamais supposé."""
+def test_variation_mesuree_sans_redemarrage():
+    """Plus grand écart entre deux instants recalculés successifs sans
+    redémarrage. Mesuré, jamais supposé. Ici l'horodatage de lecture suit la
+    mesure de l'uptime d'un délai variable : c'est ce délai que la variation
+    reflète (voir test_instant_horodate_a_l_arrivee pour ce qu'elle mesure
+    une fois la lecture horodatée à l'arrivée)."""
     t0 = T0.timestamp()
     m = memoire.Memoire()
-    assert m.gigue_max_s is None and m.gigue_mesures == 0
+    assert m.variation_max_s is None and m.variation_mesures == 0
     vrai = t0 - 5000.6
-    latences = (0.04, 1.8, 0.5, 6.9, 0.1, 1.3)
+    delais = (0.04, 1.8, 0.5, 6.9, 0.1, 1.3)
     calcules = []
-    for k, latence in enumerate(latences):
+    for k, delai in enumerate(delais):
         reponse = t0 + 20.45 + 60 * k
-        lu = reponse + latence
+        lu = reponse + delai
         m.mettre_a_jour(ReleveConsole(int(reponse - vrai), lu),
                         T0 + timedelta(seconds=lu - t0))
         calcules.append(m.demarrage_lu)
     ecarts = [abs(b - a) for a, b in zip(calcules, calcules[1:])]
     # Même calcul fait à part : la première lecture n'est que la référence
-    assert m.gigue_mesures == len(latences) - 1
-    assert m.gigue_max_s == round(max(ecarts), 1) and m.gigue_max_s > 6
+    assert m.variation_mesures == len(delais) - 1
+    assert m.variation_max_s == round(max(ecarts), 1) and m.variation_max_s > 6
     assert m.redemarrages_total == 0
-    # Un vrai redémarrage n'est pas de la gigue
-    gigue = m.gigue_max_s
+    # Un vrai redémarrage n'est pas une variation
+    variation = m.variation_max_s
     lu = t0 + 400
     m.mettre_a_jour(ReleveConsole(12, lu), T0 + timedelta(seconds=400))
-    assert m.redemarrages_total == 1 and m.gigue_max_s == gigue
-    assert m.gigue_mesures == len(latences) - 1
+    assert m.redemarrages_total == 1 and m.variation_max_s == variation
+    assert m.variation_mesures == len(delais) - 1
     # Lectures espacées de plus de 10 min : pas mesuré (dérive mêlée)
     m.mettre_a_jour(ReleveConsole(12 + 900 + 9, lu + 900), T0 + timedelta(seconds=1300))
-    assert m.gigue_mesures == len(latences) - 1 and m.gigue_max_s == gigue
-    # Heure de Home Assistant reculée de 2 min : pas du bruit, ignoré
+    assert m.variation_mesures == len(delais) - 1 and m.variation_max_s == variation
+    # Heure de Home Assistant reculée de 2 min, sans horloge monotone pour
+    # le voir : pas du bruit, ignoré
     m.mettre_a_jour(ReleveConsole(12 + 960 + 120, lu + 960), T0 + timedelta(seconds=1360))
-    assert m.gigue_mesures == len(latences) - 1 and m.redemarrages_total == 1
+    assert m.variation_mesures == len(delais) - 1 and m.redemarrages_total == 1
     # Sauvegardé ; après une relance de Home Assistant, la première lecture
-    # n'est comparée à rien pour la gigue (dérive pendant la coupure)
+    # n'est comparée à rien (dérive pendant la coupure)
     m2 = memoire.Memoire.depuis_dict(m.en_dict())
-    assert m2.gigue_max_s == gigue and m2.gigue_mesures == len(latences) - 1
+    assert m2.variation_max_s == variation and m2.variation_mesures == len(delais) - 1
     m2.mettre_a_jour(ReleveConsole(12 + 4000 + 120 + 25, lu + 4000), T0 + timedelta(hours=2))
-    assert m2.gigue_mesures == len(latences) - 1
+    assert m2.variation_mesures == len(delais) - 1
     assert m2.redemarrages_total == 1
 
 
-
-def test_gigue_garde_les_cinq_plus_grandes_valeurs():
-    """Une valeur isolée (redémarrage fusionné) reste visible à côté des
-    autres, au lieu de se cacher derrière un maximum unique."""
+def test_variation_garde_les_cinq_plus_grandes_valeurs():
+    """Logique de conservation seule, sur des valeurs choisies pour le test :
+    une valeur isolée (redémarrage fusionné) reste visible à côté des autres,
+    au lieu de se cacher derrière un maximum unique. Les valeurs sont des
+    entrées, pas des mesures : l'horodatage à l'arrivée n'y change rien."""
     m = memoire.Memoire()
     for ecart in (0.4, 2.1, 1.3, 25.4, 2.9, 0.2, 2.6, 2.3, 1.9):
-        m._mesurer_gigue(ecart, 100.0, 40.0)
-    assert m.gigues_max == [25.4, 2.9, 2.6, 2.3, 2.1]
-    assert m.gigue_max_s == 25.4 and m.gigue_mesures == 9
+        m._mesurer_variation(ecart, 60.0)
+    assert m.variations_max == [25.4, 2.9, 2.6, 2.3, 2.1]
+    assert m.variation_max_s == 25.4 and m.variation_mesures == 9
     # Écarts négatifs comptés en valeur absolue
-    m._mesurer_gigue(-3.4, 100.0, 40.0)
-    assert m.gigues_max == [25.4, 3.4, 2.9, 2.6, 2.3]
+    m._mesurer_variation(-3.4, 60.0)
+    assert m.variations_max == [25.4, 3.4, 2.9, 2.6, 2.3]
     # Sauvegardées et reprises
     m2 = memoire.Memoire.depuis_dict(m.en_dict())
-    assert m2.gigues_max == m.gigues_max and m2.gigue_max_s == 25.4
+    assert m2.variations_max == m.variations_max and m2.variation_max_s == 25.4
+
+
+class ReleveHorodate(ReleveConsole):
+    """Lecture de Sys.GetStatus telle que la produit le coordinateur :
+    arrivée à l'heure murale et à l'horloge monotone, durée de la requête."""
+
+    def __init__(self, uptime, lu_a, mono, duree=None):
+        super().__init__(uptime, lu_a)
+        self.console_lue_mono = {"Sys.GetStatus": mono}
+        self.console_duree_s = {"Sys.GetStatus": duree} if duree is not None else {}
+
+
+def _lire(m, uptime, mur, mono, duree=None):
+    m.mettre_a_jour(ReleveHorodate(uptime, mur, mono, duree),
+                    datetime.fromtimestamp(mur, timezone.utc))
+
+
+def test_saut_d_horloge_ne_fabrique_pas_de_redemarrage():
+    """Heure de Home Assistant sautée (NTP au démarrage d'une machine sans
+    horloge sauvegardée, correction manuelle) : aucun faux redémarrage, et
+    le saut est journalisé pour l'analyse de phase."""
+    t0 = T0.timestamp()
+    m = memoire.Memoire()
+    mono, mur, uptime = 1000.0, t0, 5000
+    _lire(m, uptime, mur, mono)
+    for _ in range(3):
+        mono, mur, uptime = mono + 60, mur + 60, uptime + 60
+        _lire(m, uptime, mur, mono)
+    # L'heure murale avance de 5 min d'un coup (60 s se sont écoulées)
+    mono, mur, uptime = mono + 60, mur + 60 + 300, uptime + 60
+    _lire(m, uptime, mur, mono)
+    assert m.redemarrages_total == 0
+    assert m.sauts_horloge == [{"instant": mur, "saut_s": 300.0}]
+    # Puis recule de 2 min
+    mono, mur, uptime = mono + 60, mur + 60 - 120, uptime + 60
+    _lire(m, uptime, mur, mono)
+    assert m.redemarrages_total == 0 and m.sauts_horloge_total == 2
+    assert m.sauts_horloge[-1]["saut_s"] == -120.0
+    # Un saut ne fausse pas la variation mesurée
+    assert m.variation_max_s == 0.0
+    # Un vrai redémarrage reste vu, et son instant est pris à l'heure murale
+    # du moment (celle d'après le saut)
+    mono, mur = mono + 60, mur + 60
+    _lire(m, 20, mur, mono)
+    assert m.redemarrages == [mur - 20] and m.redemarrages_total == 1
+    # Les sauts sous le seuil (réglage fin de NTP) ne sont pas des sauts
+    mono, mur = mono + 60, mur + 60 + 0.4
+    _lire(m, 80, mur, mono)
+    assert m.sauts_horloge_total == 2
+    assert m.sauts_horloge_entre(t0, mur) == 2
+    # Instants à l'heure murale : après un recul, ils ne sont plus dans
+    # l'ordre (le recul est daté avant le saut en avant qui le précède)
+    assert m.sauts_horloge[1]["instant"] < m.sauts_horloge[0]["instant"]
+    assert m.sauts_horloge_entre(mur - 50, mur) == 0
+    # Sauvegardés et repris
+    m2 = memoire.Memoire.depuis_dict(m.en_dict())
+    assert m2.sauts_horloge == m.sauts_horloge and m2.sauts_horloge_total == 2
+
+
+def test_redemarrage_detecte_par_l_horloge_monotone():
+    """Dans une session, l'uptime qui avance moins que le temps écoulé est un
+    redémarrage, même si l'uptime d'après a dépassé celui d'avant."""
+    m = memoire.Memoire()
+    t0 = T0.timestamp()
+    _lire(m, 1000, t0, 50.0)
+    # Batterie muette 2 h (réponses en cache, non relues), redémarrée à
+    # t0 + 3600 : à la lecture suivante, l'uptime (3600) dépasse 1000
+    _lire(m, 3600, t0 + 7200, 50.0 + 7200)
+    assert m.redemarrages == [t0 + 3600] and m.redemarrages_total == 1
+    # Uptime qui suit le temps à 1 s près (troncature) : rien
+    _lire(m, 3660, t0 + 7260.9, 50.0 + 7260.9)
+    assert m.redemarrages_total == 1
+
+
+def test_instant_horodate_a_l_arrivee():
+    """Ce que mesurent l'instant figé, la latence et la variation, quand la
+    lecture est horodatée à l'arrivée de la réponse.
+
+    La batterie mesure son uptime entre l'envoi et l'arrivée. Le vrai
+    démarrage est donc entre (instant − durée − 1 s) et l'instant retenu,
+    quelle que soit la répartition de l'attente avant et après la mesure."""
+    m = memoire.Memoire()
+    t0 = T0.timestamp()
+    vrai = t0 + 0.37
+    mono0 = 500.0
+    _lire(m, 9000, t0 - 9000.5, mono0 - 9000.5, 0.2)       # référence (avant)
+
+    def sondage(envoi, avant, apres):
+        """Requête envoyée à `envoi`, uptime mesuré `avant` s plus tard,
+        réponse arrivée encore `apres` s plus tard."""
+        mesure = envoi + avant
+        arrivee = mesure + apres
+        _lire(m, int(mesure - vrai), arrivee, mono0 + arrivee - t0, avant + apres)
+
+    # Première lecture après le redémarrage : serveur lent, 7,9 s d'attente
+    # avant la mesure, 0,1 s après. Horodaté au début de la boucle (l'ancien
+    # comportement), l'instant aurait été avancé de près de 8 s.
+    envoi = vrai + 20
+    sondage(envoi, 7.9, 0.1)
+    instant = m.redemarrages[-1]
+    duree = m.redemarrages_duree_s[-1]
+    assert duree == 8.0
+    assert instant - duree - 1 <= vrai <= instant
+    assert vrai - (envoi - int(envoi + 7.9 - vrai)) > 6     # l'ancien biais
+    # Les lectures suivantes, rapides, ne changent pas l'instant figé ; la
+    # latence est mesurée sous son nom
+    for k, (avant, apres) in enumerate(((0.05, 0.1), (2.5, 0.1), (0.4, 0.1), (5.0, 0.1))):
+        sondage(envoi + 60 * (k + 1), avant, apres)
+    assert m.redemarrages[-1] == instant and m.redemarrages_total == 1
+    assert m.latence_max_s == 8.0 and m.latence_mesures == 6
+    assert m.latences_max[:2] == [8.0, 5.1]
+    assert m.derniere_latence_s == 5.1
+    # Attente avant la mesure de 0,05 à 5 s, attente après constante : la
+    # variation ne garde que la troncature de l'uptime (1 s au plus)
+    assert m.variation_max_s <= 1.0, m.variations_max
+    # Attente APRÈS la mesure qui varie : elle, se voit dans la variation
+    sondage(envoi + 360, 0.1, 4.0)
+    assert m.variation_max_s >= 2.5
+    # Durée inconnue (lecture sans durée) : None, pas 0
+    m3 = memoire.Memoire()
+    _lire(m3, 9000, t0, 1.0)
+    _lire(m3, 10, t0 + 60, 61.0)
+    assert m3.redemarrages_duree_s == [None]
+    # Sauvegarde : instants et durées restent alignés
+    m2 = memoire.Memoire.depuis_dict(m.en_dict())
+    assert m2.redemarrages_duree_s == m.redemarrages_duree_s
+    assert m2.latences_max == m.latences_max
+    ancien = memoire.Memoire.depuis_dict({"redemarrages": [1.0, 2.0, 3.0],
+                                          "redemarrages_duree_s": [0.5]})
+    assert ancien.redemarrages_duree_s == [None, None, 0.5]
 
 
 class ReleveRegistre(Releve):
@@ -547,7 +682,8 @@ def test_reculs_du_registre_releves_sans_etre_classes():
     m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 100_000 * wh)], t0), T0)
     m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 100_250 * wh)], t0 + 60,
                                    sequence=18099), T0)
-    assert m.reculs_registre_total == 0 and m.cumuls_registre["gridInput"][1] == "valueMs"
+    assert m.reculs_registre_total == 0
+    assert m.cumuls_registre["gridInput"] == {"valueMs": 100_250 * wh}
     # Même lecture revue (cache) : rien
     m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 1 * wh)], t0 + 60), T0)
     assert m.reculs_registre_total == 0
@@ -555,7 +691,7 @@ def test_reculs_du_registre_releves_sans_etre_classes():
     m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 100_248 * wh)], t0 + 120,
                                    sequence=18100), T0)
     assert m.reculs_registre[-1] == {
-        "instant": t0 + 120, "canal": "gridInput", "avant_wh": 100_250.0,
+        "instant": t0 + 120, "canal": "gridInput", "unite": "valueMs", "avant_wh": 100_250.0,
         "apres_wh": 100_248.0, "recul_wh": 2.0, "a_zero": False, "pret": True,
         "sequence_avant": 18099, "sequence_apres": 18100}
     # Retombée à zéro, registre pas prêt, séquence repartie : tout est noté,
@@ -570,28 +706,58 @@ def test_reculs_du_registre_releves_sans_etre_classes():
     m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 50_000)], t0 + 240), T0)
     m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 20_000)], t0 + 300), T0)
     assert m.reculs_registre_total == 3 and m.reculs_registre[-1]["recul_wh"] == 0.008
-    # Changement d'unité (wattMinutes seul) : pas comparé, nouvelle référence
+    # Lecture privée de valueMs (wattMinutes seul) : rien à comparer dans la
+    # même unité, mais la base en valueMs n'est pas effacée...
     m.mettre_a_jour(ReleveRegistre([_canal("gridInput", watt_minutes=0)], t0 + 360), T0)
     assert m.reculs_registre_total == 3
-    assert m.cumuls_registre["gridInput"] == [0, "wattMinutes"]
+    assert m.cumuls_registre["gridInput"] == {"valueMs": 20_000, "wattMinutes": 0}
+    # ... et le recul survenu pendant ce trou est vu au retour de valueMs
+    m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 10_000)], t0 + 370), T0)
+    assert m.reculs_registre_total == 4 and m.reculs_registre[-1]["unite"] == "valueMs"
+    assert m.reculs_registre[-1]["recul_wh"] == round(10_000 / wh, 3)
+    # Les deux unités présentes : comparé en valueMs seulement (un seul recul)
+    m.mettre_a_jour(ReleveRegistre([_canal("gridInput", 5_000, watt_minutes=0)], t0 + 380), T0)
+    assert m.reculs_registre_total == 5
     # Canaux indépendants, valeurs illisibles ignorées
     m.mettre_a_jour(ReleveRegistre([_canal("outputHome", watt_minutes=900),
                                     {"name": "solar1", "valueMs": "x"}], t0 + 420), T0)
     m.mettre_a_jour(ReleveRegistre([_canal("outputHome", watt_minutes=899)], t0 + 480), T0)
     assert m.reculs_registre[-1]["canal"] == "outputHome"
+    assert m.reculs_registre[-1]["unite"] == "wattMinutes"
     assert m.reculs_registre[-1]["recul_wh"] == round(60_000 / wh, 3)
     assert "solar1" not in m.cumuls_registre
     # Sauvegardé : un recul pendant un arrêt de HA est vu au retour
     m2 = memoire.Memoire.depuis_dict(m.en_dict())
-    assert m2.reculs_registre == m.reculs_registre and m2.reculs_registre_total == 4
+    assert m2.reculs_registre == m.reculs_registre and m2.reculs_registre_total == 6
     m2.mettre_a_jour(ReleveRegistre([_canal("outputHome", watt_minutes=0)], t0 + 9000), T0)
-    assert m2.reculs_registre_total == 5 and m2.reculs_registre[-1]["a_zero"] is True
+    assert m2.reculs_registre_total == 7 and m2.reculs_registre[-1]["a_zero"] is True
     # Les 50 derniers seulement, le total continue
     for k in range(120):                             # un recul sur deux : 60
         m2.mettre_a_jour(ReleveRegistre([_canal("outputHome", watt_minutes=10 - k % 2)],
                                         t0 + 10_000 + 60 * k), T0)
     assert len(m2.reculs_registre) == memoire.RECULS_GARDES == 50
-    assert m2.reculs_registre_total == 5 + 60
+    assert m2.reculs_registre_total == 7 + 60
+    # Ancienne sauvegarde ([valeur, unité]) reprise dans le nouveau format
+    ancien = memoire.Memoire.depuis_dict({"cumuls_registre": {"gridInput": [5, "valueMs"],
+                                                              "solar1": "illisible"}})
+    assert ancien.cumuls_registre == {"gridInput": {"valueMs": 5}}
+
+
+def test_cumuls_du_registre_lus_sans_perte():
+    """Chaîne de chiffres aujourd'hui, mais pas d'hypothèse : nombre JSON,
+    « 123.0 », exposant. Decimal et non float, exact au-delà de 2^53."""
+    lire = memoire._entier_exact
+    grand = 2 ** 60 + 1                              # un float l'arrondirait
+    assert lire(str(grand)) == grand and lire(grand) == grand
+    assert float(grand) != grand
+    assert lire("123.0") == 123 and lire(123.0) == 123
+    assert lire("1.5e10") == 15_000_000_000 and lire(1.5e10) == 15_000_000_000
+    assert lire(" 42 ") == 42 and lire("-7") == -7
+    for illisible in ("x", "", "12.5", 12.5, "NaN", "Infinity", None, True, [], {}):
+        assert lire(illisible) is None, illisible
+    assert memoire._cumuls_canal({"valueMs": "1.5e10", "wattMinutes": 250}) == \
+        {"valueMs": 15_000_000_000, "wattMinutes": 250 * 60_000}
+    assert memoire._cumuls_canal({"valueMs": "x", "wattMinutes": "2"}) == {"wattMinutes": 120_000}
 
 
 if __name__ == "__main__":

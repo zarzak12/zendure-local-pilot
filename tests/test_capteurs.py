@@ -1194,6 +1194,7 @@ async def _rien():
 def _coord_console(reponses):
     return types.SimpleNamespace(
         zendure=_FausseConsole(reponses), _console={}, _console_lue_a={},
+        _console_lue_mono={}, _console_duree_s={},
         _console_absente=set(), _console_echeances={}, _passeports={},
         _passeports_vides={}, data=None,
         async_request_refresh=_rien)
@@ -1227,6 +1228,46 @@ def test_lecture_console_economise_la_batterie():
     c2 = _coord_console({"Sys.GetStatus": zendure.ErreurZendure("délai")})
     asyncio.run(lire(c2, 0))
     assert [m for m, _ in c2.zendure.appels] == ["Sys.GetStatus"]
+
+
+def test_reponses_de_la_console_horodatees_a_l_arrivee():
+    """Chaque réponse est horodatée à son arrivée (heure murale et horloge
+    monotone), avec la durée de sa requête ; pas au début de la boucle, qui
+    avancerait l'instant de démarrage de toute l'attente."""
+    import asyncio
+    horloge = {"mur": 1_797_552_000.0, "mono": 100.0}
+
+    class _Lente(_FausseConsole):
+        async def rpc(self, methode, params=None):
+            # Sys.GetStatus lent (batterie qui vient de redémarrer), le reste
+            # rapide ; l'heure murale saute de 300 s pendant Device.GetInfo
+            duree = 8.0 if methode == "Sys.GetStatus" else 0.25
+            horloge["mono"] += duree
+            horloge["mur"] += duree + (300 if methode == "Device.GetInfo" else 0)
+            return await super().rpc(methode, params)
+
+    anciennes = coordinator._horloge_murale, coordinator._horloge_mono
+    coordinator._horloge_murale = lambda: horloge["mur"]
+    coordinator._horloge_mono = lambda: horloge["mono"]
+    try:
+        c = _coord_console(dict(CONSOLE_REELLE))
+        c.zendure = _Lente(dict(CONSOLE_REELLE))
+        debut = horloge["mur"]
+        asyncio.run(coordinator.CoordinateurZendure._lire_console(c, debut))
+    finally:
+        coordinator._horloge_murale, coordinator._horloge_mono = anciennes
+    assert list(coordinator.CONSOLE_A_LIRE)[0] == "Sys.GetStatus"
+    assert c._console_lue_a["Sys.GetStatus"] == debut + 8.0
+    assert c._console_lue_mono["Sys.GetStatus"] == 108.0
+    assert c._console_duree_s["Sys.GetStatus"] == 8.0
+    assert c._console_duree_s["HEMS.GetLcnStatus"] == 0.25
+    # Les échéances restent calées sur le début du relevé
+    assert c._console_echeances["Sys.GetStatus"] == debut + 60
+    # L'horloge monotone ne voit pas le saut de l'heure murale
+    lues = c._console_lue_a
+    mono = c._console_lue_mono
+    assert lues["Sys.GetMemory"] - lues["Sys.GetStatus"] > 300
+    assert mono["Sys.GetMemory"] - mono["Sys.GetStatus"] < 5
 
 
 def test_mode_local_n_envoie_le_rapport_de_securite_qu_en_local():
@@ -1588,6 +1629,28 @@ def test_ecart_a_la_mediane_sur_le_cercle():
     assert capteurs.attributs_phase(d)["ecart_a_la_mediane_s"] == 90
 
 
+def test_phase_avec_son_incertitude_et_les_sauts_d_horloge():
+    """La durée de la requête qui a détecté le redémarrage borne la phase ;
+    un saut d'horloge entre les redémarrages comparés est signalé."""
+    d = _avec_console()
+    m = d.memoire = _memoire_neuve()
+    base = 1797552000.0
+    m.redemarrages = [base + 180 * k + 40 for k in range(5)]
+    m.redemarrages_duree_s = [None, 0.2, 0.3, 0.2, 7.9]
+    attributs = capteurs.attributs_phase(d)
+    assert attributs["duree_requete_s"] == 7.9
+    assert attributs["sauts_horloge_dans_la_comparaison"] == 0
+    # Saut entre le premier et le dernier : signalé
+    m.sauts_horloge = [{"instant": base + 400, "saut_s": 300.0}]
+    assert capteurs.attributs_phase(d)["sauts_horloge_dans_la_comparaison"] == 1
+    # Saut postérieur au dernier redémarrage : hors de la comparaison
+    m.sauts_horloge = [{"instant": base + 2000, "saut_s": 300.0}]
+    assert capteurs.attributs_phase(d)["sauts_horloge_dans_la_comparaison"] == 0
+    # Durées inconnues (instants seuls) : None
+    m.redemarrages_duree_s = []
+    assert capteurs.attributs_phase(d)["duree_requete_s"] is None
+
+
 # Passeport relevé 2 min après un redémarrage (17/12/2026, BMS 1.0.51) : les
 # 43 champs sont là, les constantes d'usine à 0. Les valeurs non nulles sont
 # celles du relevé réel. Numéro de série fictif.
@@ -1674,6 +1737,54 @@ def test_duree_du_passeport_non_alimente():
     assert attributs["vide_depuis_min"] is None
 
 
+def test_duree_du_passeport_ne_couvre_pas_une_absence_du_pack():
+    """Pack retiré puis remis, toujours sans passeport : la durée repart de
+    son retour, elle ne compte pas les heures d'absence."""
+    suivre = coordinator.suivre_passeports_vides
+    reel = _passeport_non_alimente()
+    autre = {**PASSEPORT_REMPLI, "sn": "BEAAXXXXX000009"}
+    vides = {}
+    suivre(vides, {"packData": [reel]}, LU_A)                     # vide dès 10:00
+    # Le pack n'est plus listé (un autre l'est) : la série est close
+    suivre(vides, {"packData": [autre]}, LU_A + 1800)
+    assert vides == {}
+    # Revenu 7 h 30 plus tard, toujours vide : la durée repart de là
+    suivre(vides, {"packData": [reel]}, LU_A + 8 * 3600)
+    assert vides == {"BEAAXXXXX000001": LU_A + 8 * 3600}
+    d = _avec_pack(reel)
+    d.passeports_vides = vides
+    assert capteurs.vide_depuis_min(d, 0, LU_A + 8 * 3600 + 600) == 10
+    # Un packData vide (démarrage de la batterie) n'efface rien
+    suivre(vides, {"packData": []}, LU_A + 9 * 3600)
+    assert vides == {"BEAAXXXXX000001": LU_A + 8 * 3600}
+
+
+def test_coherence_des_packs_attend_15_min_apres_un_demarrage():
+    """Le BMS vide le passeport à chaque démarrage et ne le redonne que plus
+    tard : pas d'anomalie pendant les 15 premières minutes."""
+    from datetime import datetime, timezone
+    diagnostic = sys.modules["zlp.diagnostic"]
+    coherence = diagnostic.coherence_packs
+    reel = _passeport_non_alimente()
+    assert diagnostic.DELAI_PASSEPORT_S == 900
+    for pack_data in ([], [reel], None):
+        assert coherence(1, pack_data, 120) is None
+        assert coherence(1, pack_data, 899) is None
+        assert coherence(1, pack_data, 900) is not None
+        assert coherence(1, pack_data, None) is not None       # inconnu : signalé
+    # Temps depuis le démarrage, d'après la dernière lecture de l'uptime
+    d = _avec_console()                                        # uptime 640 lu à LU_A
+    assert capteurs.depuis_demarrage_s(d, LU_A) == 640
+    assert capteurs.depuis_demarrage_s(d, LU_A + 300) == 940
+    assert capteurs.depuis_demarrage_s(_avec_console(console={}), LU_A) is None
+    # Branché dans l'attribut du capteur de passeport
+    console = {**CONSOLE_REELLE, "Device.GetPack": {"packData": [], "code": 200},
+               "Sys.GetStatus": {**CONSOLE_REELLE["Sys.GetStatus"], "uptimeS": 60}}
+    d = _avec_console(console)
+    d.console_lue_a = {k: datetime.now(timezone.utc).timestamp() for k in console}
+    assert capteurs.attributs_passeport(d, 0)["coherence"] is None
+
+
 def test_compteur_lu_par_le_hems():
     assert _valeur("compteur_hems", _avec_console()) == "INDISPONIBLE"     # brand 0
     topo = {**CONSOLE_REELLE["HEMS.GetLcnTopology"], "brand": 13, "meterIp": "10.0.0.9",
@@ -1734,13 +1845,24 @@ def test_attribut_des_intervalles_courts():
     assert attributs["intervalles_sous_60s"] == [45.0, 31.5]
     d.memoire.redemarrages = [b, b + 180, b + 400]
     assert jour.attributs(d)["intervalles_sous_60s"] == []
-    # Gigue mesurée exposée telle quelle
-    assert attributs["gigue_max_s"] is None and attributs["gigue_mesures"] == 0
-    assert attributs["gigues_plus_grandes_s"] == []
-    d.memoire.gigues_max, d.memoire.gigue_mesures = [25.4, 2.9, 2.6, 2.3, 2.1], 1440
+    # Variation, latence et sauts d'horloge exposés tels quels, chacun sous
+    # son nom (valeurs choisies pour le test)
+    assert attributs["variation_instant_max_s"] is None and attributs["variation_mesures"] == 0
+    assert attributs["variations_instant_plus_grandes_s"] == []
+    assert attributs["latence_s"] is None and attributs["latences_plus_longues_s"] == []
+    assert attributs["sauts_horloge"] == [] and attributs["sauts_horloge_total"] == 0
+    m = d.memoire
+    m.variations_max, m.variation_mesures = [25.4, 2.9, 2.6, 2.3, 2.1], 1440
+    m.latences_max, m.latence_mesures, m.derniere_latence_s = [8.0, 1.2], 1441, 0.3
+    m.sauts_horloge, m.sauts_horloge_total = [{"instant": b + 50, "saut_s": 300.0}], 1
     attributs = jour.attributs(d)
-    assert (attributs["gigue_max_s"], attributs["gigue_mesures"]) == (25.4, 1440)
-    assert attributs["gigues_plus_grandes_s"] == [25.4, 2.9, 2.6, 2.3, 2.1]
+    assert (attributs["variation_instant_max_s"], attributs["variation_mesures"]) == (25.4, 1440)
+    assert attributs["variations_instant_plus_grandes_s"] == [25.4, 2.9, 2.6, 2.3, 2.1]
+    assert attributs["latence_s"] == 0.3 and attributs["latences_plus_longues_s"] == [8.0, 1.2]
+    assert attributs["latence_mesures"] == 1441
+    assert attributs["sauts_horloge"][0]["saut_s"] == 300.0
+    assert attributs["sauts_horloge"][0]["instant"].startswith("2026-12-")
+    assert "gigue_max_s" not in attributs
 
 
 
@@ -1750,7 +1872,7 @@ def test_capteur_des_reculs_du_registre():
     d.memoire = memoire.Memoire()
     # Rien relevé encore : indisponible plutôt que 0
     assert _valeur("registre_reculs", d) == "INDISPONIBLE"
-    d.memoire.cumuls_registre = {"gridInput": [0, "valueMs"]}
+    d.memoire.cumuls_registre = {"gridInput": {"valueMs": 0}}
     assert _valeur("registre_reculs", d) == 0
     d.memoire.reculs_registre = [
         {"instant": LU_A, "canal": "gridInput", "avant_wh": 5.0, "apres_wh": 0.0,
