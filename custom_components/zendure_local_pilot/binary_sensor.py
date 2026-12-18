@@ -16,6 +16,7 @@ from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .calculs import alarmes_memoire, memoire_critique
 from .const import DOMAIN, VC_EN_VEILLE
 from .coordinator import CoordinateurZendure, Donnees
 from .entity import EntiteShelly, EntiteZendure
@@ -184,6 +185,34 @@ BINAIRES: tuple[DescriptionBinaire, ...] = (
         present=lambda d: "slaveAddr" in d.proprietes,
         attributs=lambda d: {"slave_addr": d.proprietes.get("slaveAddr"),
                              "liaison_rs485": d.proprietes.get("powerhubStatus")},
+    ),
+    # Seuils de la console Zendure elle-même (voir calculs.alarmes_memoire).
+    # Les attributs disent laquelle des trois conditions a déclenché.
+    DescriptionBinaire(
+        key="memoire_critique",
+        name="Mémoire critique",
+        device_class=BinarySensorDeviceClass.PROBLEM,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=lambda d: memoire_critique(d.rpc("Sys.GetMemory")),
+        present=lambda d: alarmes_memoire(d.rpc("Sys.GetMemory")) is not None,
+        attributs=lambda d: alarmes_memoire(d.rpc("Sys.GetMemory")) or {},
+    ),
+    # Plan d'énergie : le sous-système d'où sort la remontée toutes les
+    # 3 minutes. Un arrêt pendant un calme serait la trace du mécanisme.
+    DescriptionBinaire(
+        key="plan_energie_actif",
+        name="Plan d'énergie actif",
+        icon="mdi:calendar-sync",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=lambda d: _booleen(d.rpc("Energy.GetLedger"), "planRunning"),
+        present=lambda d: "planRunning" in d.rpc("Energy.GetLedger"),
+        attributs=lambda d: {
+            "raison": d.rpc("Energy.GetLedger").get("notReadyReason"),
+            "horloge_valide": d.rpc("Energy.GetLedger").get("clockValid"),
+            "politique_demarrage": d.rpc("Energy.GetLedger").get("startPolicy"),
+            # N'avance que quand de l'énergie passe : ne date rien.
+            "sequence": d.rpc("Energy.GetLedger").get("sequence"),
+        },
     ),
 )
 

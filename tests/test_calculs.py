@@ -126,6 +126,65 @@ def test_capacite_totale():
     assert calculs.capacite_totale([]) == 0.0
 
 
+# Relevé réel de Sys.GetMemory (18/12/2026, mode cloud, MQTT HA coupé)
+MEMOIRE_REELLE = {
+    "internalFree": 37412, "internalLargest": 20480, "dmaFree": 29656, "dmaTotal": 202240,
+    "tlsContig": 18432, "arenaActive": True, "arenaTotal": 25600, "arenaFree": 22604,
+    "arenaMin": 7540, "arenaLargest": 18432, "arenaFallback": 0,
+}
+
+
+def test_alarmes_memoire_seuils_zendure():
+    alarmes = calculs.alarmes_memoire
+    critique = calculs.memoire_critique
+    assert alarmes(MEMOIRE_REELLE) == {"tls_bas": False, "echec_tls": False, "dma_bas": False}
+    assert critique(MEMOIRE_REELLE) is False
+    # Chaque condition isolément
+    assert alarmes({**MEMOIRE_REELLE, "tlsContig": 18431})["tls_bas"] is True
+    assert alarmes({**MEMOIRE_REELLE, "arenaFallback": 1})["echec_tls"] is True
+    assert alarmes({**MEMOIRE_REELLE, "dmaFree": 16383})["dma_bas"] is True
+    assert critique({**MEMOIRE_REELLE, "dmaFree": 16383}) is True
+    # Combinaison : chaque cause est signalée
+    toutes = alarmes({**MEMOIRE_REELLE, "tlsContig": 1000, "arenaFallback": 3, "dmaFree": 100})
+    assert toutes == {"tls_bas": True, "echec_tls": True, "dma_bas": True}
+    # Arène inactive : pas d'alarme TLS même si le bloc est petit (règle Zendure)
+    assert alarmes({**MEMOIRE_REELLE, "arenaActive": False, "tlsContig": 0})["tls_bas"] is False
+    # dmaFree à 0 : la console le traite comme absent, pas comme une alarme
+    assert alarmes({**MEMOIRE_REELLE, "dmaFree": 0})["dma_bas"] is False
+    # Réponse vide, champs absents
+    assert alarmes({}) is None and alarmes(None) is None and critique({}) is None
+    assert alarmes({"internalFree": 37412}) is None
+    assert alarmes({"arenaFallback": 0}) == {"tls_bas": False, "echec_tls": False, "dma_bas": False}
+
+
+def test_phase_dans_le_cycle_de_trois_minutes():
+    from datetime import datetime, timedelta, timezone
+    phase = calculs.phase_cycle
+    paris = timezone(timedelta(hours=1))
+    # Démarrages relevés le 18/12/2026 (heure de Paris) : 08:53:54 et 18:34:55 la veille
+    assert phase(datetime(2026, 12, 18, 8, 53, 54, tzinfo=paris)) == 174
+    assert phase(datetime(2026, 12, 17, 18, 34, 55, tzinfo=paris)) == 115
+    # Minuit pile, local ou UTC : phase 0 (86 400 et 3 600 sont multiples de 180)
+    assert phase(datetime(2026, 12, 18, 0, 0, 0, tzinfo=paris)) == 0
+    assert phase(datetime(2026, 12, 18, 0, 0, 0, tzinfo=timezone.utc)) == 0
+    # Passage de minuit : 23:59:59 puis 00:00:01
+    assert phase(datetime(2026, 12, 17, 23, 59, 59, tzinfo=paris)) == 179
+    assert phase(datetime(2026, 12, 18, 0, 0, 1, tzinfo=paris)) == 1
+    # Horodatage brut, cycle non standard, valeurs invalides
+    assert phase(1797591178.6) == 1797591178 % 180
+    assert phase(125, cycle=60) == 5
+    assert phase(None) is None and phase("x") is None and phase(10, cycle=0) is None
+
+
+def test_marque_du_compteur_hems():
+    nom = calculs.nom_marque_compteur
+    for n, attendu in calculs.MARQUES_COMPTEUR.items():
+        assert nom(n) == attendu
+    assert nom(13) == "METER_ZENDURE_SHELLY_CT1"
+    assert nom(7) == "UNKNOWN (7)"
+    assert nom(0) is None and nom(None) is None and nom("x") is None
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     echecs = 0

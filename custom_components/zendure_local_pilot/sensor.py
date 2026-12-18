@@ -31,12 +31,16 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .calculs import (
+    CYCLE_GRILLE_S,
+    SEUIL_DMA_ZENDURE,
     capacite_pack,
     capacite_totale,
     echelle_soc,
     efficacite_charge,
     efficacite_decharge,
+    nom_marque_compteur,
     nom_modele,
+    phase_cycle,
     puissance_batterie_nette,
     puissance_dc_packs,
     pv_vers_batterie,
@@ -46,6 +50,7 @@ from .const import CONF_NB_PACKS, DEFAUT_NB_PACKS, DOMAIN
 from .coordinator import CoordinateurZendure, Donnees
 from .diagnostic import (
     SENS_AUTORISES,
+    coherence_packs,
     passeport_rempli,
     resume_passeport,
     verifier_passeport,
@@ -67,6 +72,11 @@ def _i(source: dict[str, Any], cle: str, defaut: int = 0) -> int:
         return int(source.get(cle, defaut) or 0)
     except (TypeError, ValueError):
         return defaut
+
+
+def _entier_lu(valeur: Any) -> bool:
+    """Un nombre réellement présent dans une réponse (pas un booléen)."""
+    return isinstance(valeur, (int, float)) and not isinstance(valeur, bool)
 
 
 def _dixiemes_kelvin(valeur: int) -> float:
@@ -298,6 +308,88 @@ def demarrage_batterie(d: Donnees) -> datetime | None:
     return instant.replace(second=0, microsecond=0)
 
 
+def dernier_redemarrage(d: Donnees) -> float | None:
+    """Instant du dernier redémarrage détecté (horodatage Unix, au dixième).
+
+    Figé à sa première détection par la mémoire : jamais recalculé à partir
+    de lecture − uptime, qui oscille d'une à deux secondes d'un sondage à
+    l'autre. Le démarrage de référence (premier connu, non compté) n'y
+    figure pas : None tant qu'aucun redémarrage n'a été vu.
+    """
+    if d.memoire is None or not d.memoire.redemarrages:
+        return None
+    return d.memoire.redemarrages[-1]
+
+
+def phase_demarrage(d: Donnees) -> int | None:
+    instant = dernier_redemarrage(d)
+    return None if instant is None else phase_cycle(instant)
+
+
+def ecart_phase_mediane(d: Donnees, nombre: int = 20) -> int | None:
+    """Écart (s) entre la phase du dernier redémarrage et la phase médiane
+    des `nombre` redémarrages précédents, sur le cercle de 180 s (−90 à +90).
+
+    Proche de 0 : le démarrage tombe sur la grille habituelle. Un écart qui
+    se maintient après un saut : la minuterie a été réancrée.
+    """
+    phase = phase_demarrage(d)
+    if phase is None:
+        return None
+    demi = CYCLE_GRILLE_S // 2
+    ecarts = sorted(
+        (phase_cycle(t) - phase + demi) % CYCLE_GRILLE_S - demi
+        for t in d.memoire.redemarrages[-nombre - 1:-1]
+    )
+    if not ecarts:
+        return None
+    return -ecarts[len(ecarts) // 2]
+
+
+def attributs_phase(d: Donnees) -> dict[str, Any]:
+    instant = dernier_redemarrage(d)
+    if instant is None:
+        return {}
+    return {
+        "cycle_s": CYCLE_GRILLE_S,
+        "instant": datetime.fromtimestamp(instant, timezone.utc).isoformat(),
+        "ecart_a_la_mediane_s": ecart_phase_mediane(d),
+    }
+
+
+def attributs_redemarrages(m: Memoire | None) -> dict[str, Any]:
+    if m is None:
+        return {}
+    return {
+        "dernier": datetime.fromtimestamp(m.redemarrages[-1], timezone.utc).isoformat()
+        if m.redemarrages else None,
+        "depuis_installation": m.redemarrages_total,
+        "ecart_median_min": m.ecart_median_redemarrages(),
+    }
+
+
+def compteur_hems(d: Donnees) -> str | None:
+    """Compteur que lit le HEMS, sous son nom lisible (None : aucun)."""
+    marque = d.rpc("HEMS.GetLcnTopology").get("brand")
+    nom = nom_marque_compteur(marque)
+    if nom is None:
+        return None
+    return COMPTEURS_HEMS.get(int(marque), nom)
+
+
+def attributs_compteur_hems(d: Donnees) -> dict[str, Any]:
+    topo = d.rpc("HEMS.GetLcnTopology")
+    return {
+        "marque_firmware": nom_marque_compteur(topo.get("brand")),
+        "ip": topo.get("meterIp"),
+        "periode_ms": topo.get("pollMs"),
+        "phase_a": topo.get("aPower"),
+        "phase_b": topo.get("bPower"),
+        "phase_c": topo.get("cPower"),
+        "total": topo.get("totalPower"),
+    }
+
+
 def connexion_reseau(d: Donnees) -> str | None:
     info = d.rpc("Device.GetInfo")
     if not info:
@@ -385,10 +477,28 @@ def etat_passeport(d: Donnees, i: int) -> str | None:
     return None
 
 
+def vide_depuis_min(d: Donnees, i: int, maintenant: float | None = None) -> int | None:
+    """Depuis combien de minutes le passeport du i-ème pack est vide."""
+    if len(d.packs) <= i or not d.packs[i].get("sn"):
+        return None
+    debut = d.passeports_vides.get(str(d.packs[i]["sn"]))
+    if debut is None:
+        return None
+    if maintenant is None:
+        maintenant = datetime.now(timezone.utc).timestamp()
+    return max(int((maintenant - debut) // 60), 0)
+
+
 def attributs_passeport(d: Donnees, i: int) -> dict[str, Any]:
+    # Contrôles valables même sans aucun passeport complet relevé : ce sont
+    # eux qui documentent un passeport qui ne revient pas.
+    controles: dict[str, Any] = {"vide_depuis_min": vide_depuis_min(d, i)}
+    if "Device.GetPack" in d.console:
+        controles["coherence"] = coherence_packs(
+            d.proprietes.get("packNum"), d.rpc("Device.GetPack").get("packData"))
     passeport = passeport_pack(d, i)
     if passeport is None:
-        return {}
+        return controles
     sn = passeport["pack"].get("sn")
     actuel = next((p for p in d.rpc("Device.GetPack").get("packData") or []
                    if isinstance(p, dict) and p.get("sn") == sn), None)
@@ -399,6 +509,7 @@ def attributs_passeport(d: Donnees, i: int) -> dict[str, Any]:
         # False : le BMS a vidé le passeport (batterie redémarrée depuis), les
         # valeurs affichées sont celles du dernier relevé complet.
         "a_jour": actuel is not None and passeport_rempli(actuel),
+        **controles,
     }
 
 
@@ -786,7 +897,64 @@ CAPTEURS: tuple[DescriptionCapteur, ...] = (
             "fragmentation_pct": d.rpc("Sys.GetMemory").get("internalFragPct"),
             "utilisee_pct": d.rpc("Sys.GetMemory").get("internalUsedPct"),
             "tls_contigu": d.rpc("Sys.GetMemory").get("tlsContig"),
+            "dma_libre": d.rpc("Sys.GetMemory").get("dmaFree"),
+            "dma_total": d.rpc("Sys.GetMemory").get("dmaTotal"),
+            "arene_min": d.rpc("Sys.GetMemory").get("arenaMin"),
+            "arene_echecs": d.rpc("Sys.GetMemory").get("arenaFallback"),
+            "arene_libre": d.rpc("Sys.GetMemory").get("arenaFree"),
+            "arene_plus_grand_bloc": d.rpc("Sys.GetMemory").get("arenaLargest"),
         },
+    ),
+    # Mémoire des tampons de la pile réseau : la console Zendure alerte
+    # sous 16 Ko. Sous-ensemble de la mémoire interne sur l'ESP32-C3.
+    DescriptionCapteur(
+        key="dma_libre", name="batterie DMA libre", icon="mdi:memory",
+        native_unit_of_measurement=UnitOfInformation.BYTES,
+        suggested_unit_of_measurement=UnitOfInformation.KIBIBYTES,
+        device_class=SensorDeviceClass.DATA_SIZE, state_class=MESURE,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=lambda d: int(d.rpc("Sys.GetMemory")["dmaFree"]),
+        present=lambda d: _entier_lu(d.rpc("Sys.GetMemory").get("dmaFree")),
+        attributs=lambda d: {"total": d.rpc("Sys.GetMemory").get("dmaTotal"),
+                             "seuil_alarme_zendure": SEUIL_DMA_ZENDURE},
+    ),
+    # Redémarrages du module réseau, repérés à chaque lecture de l'uptime :
+    # tous, et pas seulement ceux qu'un sondage de HA attrape (environ un
+    # sur cinq rend la batterie « indisponible »).
+    _memo("redemarrages_jour", "batterie redémarrages jour",
+          lambda m: m.redemarrages_jour,
+          state_class=SensorStateClass.TOTAL_INCREASING, icon="mdi:restart-alert",
+          entity_category=EntityCategory.DIAGNOSTIC,
+          attributs=lambda d: attributs_redemarrages(d.memoire)),
+    # Phase du dernier redémarrage dans le cycle de 180 s (remontée du
+    # registre d'énergie, CONFIG_ENERGY_REPORT_MINUTES=3). Une grille stable
+    # donne une ligne presque plate dans l'historique ; un réancrage, une
+    # marche. Indisponible tant qu'aucun redémarrage n'a été détecté.
+    DescriptionCapteur(
+        key="phase_demarrage", name="batterie phase démarrage", icon="mdi:sine-wave",
+        native_unit_of_measurement=UnitOfTime.SECONDS, state_class=MESURE,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=phase_demarrage,
+        present=lambda d: phase_demarrage(d) is not None,
+        attributs=lambda d: attributs_phase(d),
+    ),
+    # Lots du registre d'énergie en attente d'envoi au cloud : un arriéré qui
+    # grossit signale un envoi bloqué.
+    DescriptionCapteur(
+        key="registre_en_attente", name="registre en attente d'envoi", icon="mdi:cloud-upload",
+        state_class=MESURE, entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=lambda d: int(d.rpc("Energy.GetLedger")["historyBatches"]),
+        present=lambda d: _entier_lu(d.rpc("Energy.GetLedger").get("historyBatches")),
+        attributs=lambda d: {"pret": d.rpc("Energy.GetLedger").get("ready"),
+                             "raison": d.rpc("Energy.GetLedger").get("notReadyReason")},
+    ),
+    # Compteur que lit le HEMS (bloc METER de la console) : absent sans HEMS.
+    DescriptionCapteur(
+        key="compteur_hems", name="compteur HEMS", icon="mdi:meter-electric",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        valeur=compteur_hems,
+        present=lambda d: compteur_hems(d) is not None,
+        attributs=attributs_compteur_hems,
     ),
     # Uptime : la même information que « démarrage », lisible d'un coup d'œil
     # et traçable (une chute à 0 dans l'historique = un redémarrage).

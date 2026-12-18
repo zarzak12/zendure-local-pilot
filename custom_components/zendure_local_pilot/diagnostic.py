@@ -70,7 +70,32 @@ def lire_zenconfig(texte: Any) -> dict[str, Any]:
 
 # ---- Device.GetPack : passeport batterie ----
 
-# Tant que ces champs valent 0, le BMS n'a pas encore transmis le passeport.
+# Les 43 champs du passeport, dans l'ordre de la console Zendure
+# (battery_passport.c).
+CHAMPS_PASSEPORT = (
+    # Santé et performances
+    "batCapDegRatePct", "socePct", "batSysSocPct", "soc20PowerFadeRatePct",
+    "soc80PowerFadeRatePct", "batRatePwrWithEngRatio", "batInitRtePct",
+    "batCycleLife50RtePct", "batRemRtePct", "batRteFadePct",
+    "curSelfDischChangeTrendPct", "interResChangeRatePct", "batCalendarLifeYears",
+    "batCycleLifeTestPwrRate", "batCapEndThrdPct",
+    # Puissance, capacité et tension
+    "soc20InitPowerW", "soc80InitPowerW", "soc20RemPowerW", "soc80RemPowerW",
+    "batMaxAvlPowerW", "batAccuChDischTotalEngkWh", "batAccuChDischTotalCapAh",
+    "batRateCapAh", "batRemCapAh", "batRateEngkWh", "batRemAvlEngkWh",
+    "batSysMinVoltV", "batSysMaxVoltV", "batSysRateVoltV",
+    # Vieillissement
+    "initSelfDischRatePct", "curSelfDischRatePct", "initInterResmOhm",
+    "batCycleLifeNbr", "batCycleNbr",
+    # Températures et événements
+    "batTempInforDegC", "staticTempLowLmtDegC", "staticTempHighLmtDegC",
+    "aboveUpExtrTempTimeMin", "belowLoExtrTempTimeMin", "aboveUpExtrTempChTimeMin",
+    "belowLoExtrTempChTimeMin", "deepDischCountNbr", "overChCountNbr",
+)
+
+# Constantes d'usine : capacité, énergie et tension nominales, durée de vie
+# en cycles. Elles ne peuvent pas valoir 0 sur une batterie en service :
+# toutes à 0 ensemble, c'est un passeport retourné mais non alimenté.
 CHAMPS_REMPLIS = ("batRateCapAh", "batRateEngkWh", "batSysRateVoltV", "batCycleLifeNbr")
 
 
@@ -85,6 +110,58 @@ def nombre(valeur: Any) -> float | None:
 
 def passeport_rempli(pack: dict[str, Any]) -> bool:
     return all((nombre(pack.get(c)) or 0) > 0 for c in CHAMPS_REMPLIS)
+
+
+def champs_passeport_presents(pack: dict[str, Any]) -> list[str]:
+    return [c for c in CHAMPS_PASSEPORT if c in pack]
+
+
+def passeport_non_alimente(pack: Any) -> bool:
+    """Passeport retourné mais non alimenté : le symptôme réel.
+
+    Le pack est là, les champs du passeport aussi, mais toutes les
+    constantes d'usine (CHAMPS_REMPLIS) valent 0 ou manquent. À distinguer
+    d'un pack sans aucun champ de passeport (non pris en charge).
+    """
+    if not isinstance(pack, dict) or not champs_passeport_presents(pack):
+        return False
+    return all(not nombre(pack.get(c)) for c in CHAMPS_REMPLIS)
+
+
+def message_non_alimente(pack: dict[str, Any]) -> str:
+    return (f"passeport retourné mais non alimenté : "
+            f"{len(champs_passeport_presents(pack))} champs présents, "
+            f"toutes les constantes d'usine à 0")
+
+
+def coherence_packs(pack_num: Any, pack_data: Any) -> str | None:
+    """Le rapport et Device.GetPack disent-ils la même chose des packs ?
+
+    Cas réel (BMS 1.0.51) : les packs sont là, les 43 champs du passeport
+    aussi, mais toutes les constantes d'usine valent 0. Cas plus rares :
+    packNum (rapport de propriétés) annonce des packs que Device.GetPack ne
+    retourne pas, ou des packs sans aucun champ de passeport (non pris en
+    charge, comme le dit la console). Chaque anomalie est listée, séparée
+    par « ; ». None : rien à signaler.
+    """
+    packs = [p for p in pack_data if isinstance(p, dict)] if isinstance(pack_data, list) else []
+    n = nombre(pack_num)
+    annonces = int(n) if n is not None else None
+    anomalies: list[str] = []
+    if annonces is not None and annonces >= 1 and not packs:
+        anomalies.append(
+            f"{annonces} pack(s) annoncé(s) par le rapport, aucun retourné par Device.GetPack")
+    elif annonces is not None and annonces > len(packs) >= 1:
+        anomalies.append(
+            f"{annonces} pack(s) annoncé(s) par le rapport, {len(packs)} retourné(s) "
+            "par Device.GetPack")
+    if packs and not any(champs_passeport_presents(p) for p in packs):
+        anomalies.append("Device.GetPack ne contient aucun champ de passeport : non pris en charge")
+    for i, pack in enumerate(packs):
+        if passeport_non_alimente(pack):
+            prefixe = f"pack {i + 1} : " if len(packs) > 1 else ""
+            anomalies.append(prefixe + message_non_alimente(pack))
+    return " ; ".join(anomalies) or None
 
 
 def _ecart_relatif(a: float, b: float) -> float:

@@ -1194,7 +1194,8 @@ async def _rien():
 def _coord_console(reponses):
     return types.SimpleNamespace(
         zendure=_FausseConsole(reponses), _console={}, _console_lue_a={},
-        _console_absente=set(), _console_echeances={}, _passeports={}, data=None,
+        _console_absente=set(), _console_echeances={}, _passeports={},
+        _passeports_vides={}, data=None,
         async_request_refresh=_rien)
 
 
@@ -1433,6 +1434,264 @@ def test_uptime_sens_autorises_et_limites_produit():
     assert _valeur("produit_charge_max", d) == 4000
     assert _valeur("produit_decharge_max", d) == 5000
     assert _valeur("produit_sortie_min", _avec_console()) == "INDISPONIBLE"
+
+
+
+MEMOIRE_REELLE = {
+    "internalFree": 37412, "internalLargest": 20480, "internalFragPct": 42,
+    "internalUsedPct": 82, "dmaFree": 29656, "dmaTotal": 202240, "tlsContig": 18432,
+    "arenaActive": True, "arenaTotal": 25600, "arenaFree": 22604, "arenaMin": 7540,
+    "arenaLargest": 18432, "arenaFallback": 0, "code": 200,
+}
+REGISTRE_REEL = {
+    "sequence": 18098, "slotSeconds": 60, "historyBatches": 0, "ready": True,
+    "planRunning": True, "clockValid": True, "dataReady": True, "autoStartOnTime": True,
+    "startPolicy": "time_ready", "notReadyReason": "ready", "code": 200,
+}
+
+
+def test_memoire_et_alarmes_de_la_console():
+    d = _avec_console({**CONSOLE_REELLE, "Sys.GetMemory": MEMOIRE_REELLE})
+    assert _valeur("dma_libre", d) == 29656
+    assert _binaire("memoire_critique", d) is False
+    libre = next(x for x in capteurs.CAPTEURS if x.key == "memoire_libre")
+    attributs = libre.attributs(d)
+    assert attributs["dma_libre"] == 29656 and attributs["arene_echecs"] == 0
+    assert attributs["arene_min"] == 7540 and attributs["plus_grand_bloc"] == 20480
+    critique = next(x for x in binaires.BINAIRES if x.key == "memoire_critique")
+    d = _avec_console({**CONSOLE_REELLE, "Sys.GetMemory": {**MEMOIRE_REELLE, "arenaFallback": 2}})
+    assert _binaire("memoire_critique", d) is True
+    assert critique.attributs(d) == {"tls_bas": False, "echec_tls": True, "dma_bas": False}
+    # Sans Sys.GetMemory : indisponibles
+    assert _valeur("dma_libre", _avec_console()) == "INDISPONIBLE"
+    assert _binaire("memoire_critique", _avec_console()) == "INDISPONIBLE"
+
+
+def test_sante_du_registre_d_energie():
+    d = _avec_console({**CONSOLE_REELLE, "Energy.GetLedger": REGISTRE_REEL})
+    assert _binaire("plan_energie_actif", d) is True
+    assert _valeur("registre_en_attente", d) == 0
+    plan = next(x for x in binaires.BINAIRES if x.key == "plan_energie_actif")
+    assert plan.attributs(d) == {"raison": "ready", "horloge_valide": True,
+                                 "politique_demarrage": "time_ready", "sequence": 18098}
+    arrete = {**REGISTRE_REEL, "ready": False, "planRunning": False,
+              "notReadyReason": "plan_not_started", "historyBatches": 37}
+    d = _avec_console({**CONSOLE_REELLE, "Energy.GetLedger": arrete})
+    assert _binaire("plan_energie_actif", d) is False
+    assert _valeur("registre_en_attente", d) == 37
+    # Ancien registre sans ces champs (relevé du 17/12) : indisponibles
+    d = _avec_console()
+    assert _binaire("plan_energie_actif", d) == "INDISPONIBLE"
+    assert _valeur("registre_en_attente", d) == "INDISPONIBLE"
+    d = _avec_console({**CONSOLE_REELLE, "Energy.GetLedger": {}})
+    assert _binaire("plan_energie_actif", d) == "INDISPONIBLE"
+
+
+def _memoire_neuve():
+    return sys.modules["zlp.memoire"].Memoire()
+
+
+def _sondage(m, uptime, lu):
+    """Un sondage : Sys.GetStatus lu à `lu`, passé à la mémoire."""
+    from datetime import datetime, timezone
+    console = {**CONSOLE_REELLE, "Sys.GetStatus": {**CONSOLE_REELLE["Sys.GetStatus"],
+                                                   "uptimeS": uptime}}
+    d = _avec_console(console)
+    d.console_lue_a = {k: lu for k in console}
+    d.memoire = m
+    m.mettre_a_jour(d, datetime.fromtimestamp(lu, timezone.utc))
+    return d
+
+
+def test_phase_indisponible_sans_redemarrage_detecte():
+    m = _memoire_neuve()
+    d = _sondage(m, 640, LU_A)            # premier démarrage connu : référence
+    assert m.dernier_demarrage == LU_A - 640 and m.redemarrages == []
+    assert _valeur("phase_demarrage", d) == "INDISPONIBLE"
+    assert _valeur("redemarrages_jour", d) == 0
+    phase = next(x for x in capteurs.CAPTEURS if x.key == "phase_demarrage")
+    assert phase.attributs(d) == {}
+    # Sans mémoire ni console : indisponible aussi
+    assert _valeur("phase_demarrage", _avec_console(console={})) == "INDISPONIBLE"
+    jour = next(x for x in capteurs.CAPTEURS if x.key == "redemarrages_jour")
+    assert jour.attributs(_avec_console()) == {}
+
+
+def test_phase_figee_malgre_la_latence_des_sondages():
+    """uptimeS tronqué à la seconde et latence variable : lecture − uptime
+    oscille de une à deux secondes. La phase affichée ne doit pas bouger."""
+    m = _memoire_neuve()
+    _sondage(m, 5000, LU_A)
+    demarrage = LU_A + 6000.7              # vrai démarrage, en cours de seconde
+    latences = (0.05, 1.9, 0.3, 1.2, 0.08, 1.75, 0.6, 1.95, 0.02, 1.4, 0.9, 1.6)
+    phases, instants, bruts = set(), set(), set()
+    for k, latence in enumerate(latences):
+        reponse = demarrage + 25.3 + 60 * k + (k % 4) * 0.21   # la batterie répond
+        uptime = int(reponse - demarrage)                       # tronqué à la seconde
+        lu = reponse + latence                                  # horodatage côté HA
+        d = _sondage(m, uptime, lu)
+        phases.add(_valeur("phase_demarrage", d))
+        instants.add(capteurs.attributs_phase(d)["instant"])
+        bruts.add(int(lu - uptime) % 180)
+    # Le bruit existe bien dans la mesure brute...
+    assert len(bruts) > 1, bruts
+    # ... mais ni l'instant stocké ni la phase ne bougent d'une seconde
+    assert m.redemarrages_total == 1 and len(m.redemarrages) == 1
+    assert len(phases) == 1 and len(instants) == 1
+    assert m.dernier_demarrage == m.redemarrages[0]
+    assert abs(m.redemarrages[0] - demarrage) < 2.5
+
+
+# Redémarrages spontanés de la nuit du 17 au 18/12/2026 (heure de Paris), à
+# la minute près, tels que relevés. Les secondes sont reconstituées à partir
+# des phases mesurées : 148 s à 00:17, 174 s à 08:53:54 (dérive linéaire).
+# 03:21 et 03:37 tombent hors de la grille ; leurs secondes sont inconnues.
+NUIT_17_18 = (
+    "00:17", "00:35", "00:41", "00:47", "00:50", "01:02", "01:05", "01:50", "01:53",
+    "02:35", "02:38", "03:02", "03:21", "03:37", "03:53", "04:02", "04:05", "04:26",
+    "05:05", "05:14", "05:53", "06:05", "06:17", "06:26", "06:35", "06:47", "07:08",
+    "07:23", "08:29", "08:47", "08:50", "08:53",
+)
+HORS_GRILLE = ("03:21", "03:37")
+
+
+def _instants_nuit():
+    from datetime import datetime, timedelta, timezone
+    paris = timezone(timedelta(hours=1))
+    debut, fin = 17, 8 * 60 + 53            # minutes du jour
+    instants = []
+    for hm in NUIT_17_18:
+        h, mn = map(int, hm.split(":"))
+        minute = h * 60 + mn
+        phase = 148 + 26 * (minute - debut) / (fin - debut)
+        seconde = 30 if hm in HORS_GRILLE else int(phase) - 120
+        instants.append(datetime(2026, 12, 18, h, mn, seconde, tzinfo=paris).timestamp())
+    return instants
+
+
+def test_grille_de_trois_minutes_sur_la_nuit_reelle():
+    instants = _instants_nuit()
+    calculs = sys.modules["zlp.calculs"]
+    # 30 redémarrages sur 32 dans la même minute du cycle de 3 min
+    sur_grille = [t for t in instants if 120 <= calculs.phase_cycle(t) < 180]
+    assert len(sur_grille) == 30
+    assert calculs.phase_cycle(instants[-1]) == 174
+    d = _avec_console()
+    d.memoire = _memoire_neuve()
+    for j in range(5, len(instants)):
+        d.memoire.redemarrages = instants[:j + 1]
+        ecart = capteurs.attributs_phase(d)["ecart_a_la_mediane_s"]
+        if NUIT_17_18[j] in HORS_GRILLE:
+            assert abs(ecart) > 30, (NUIT_17_18[j], ecart)
+        else:
+            assert abs(ecart) <= 15, (NUIT_17_18[j], ecart)
+    # Écart médian entre redémarrages de la nuit : un quart d'heure environ
+    d.memoire.redemarrages = instants
+    d.memoire.redemarrages_total = len(instants)
+    jour = next(x for x in capteurs.CAPTEURS if x.key == "redemarrages_jour")
+    attributs = jour.attributs(d)
+    assert attributs["depuis_installation"] == 32
+    assert 9 <= attributs["ecart_median_min"] <= 18
+    assert attributs["dernier"].startswith("2026-12-18T07:53:54")
+
+
+# Passeport relevé 2 min après un redémarrage (17/12/2026, BMS 1.0.51) : les
+# 43 champs sont là, les constantes d'usine à 0. Les valeurs non nulles sont
+# celles du relevé réel. Numéro de série fictif.
+def _passeport_non_alimente():
+    diagnostic = sys.modules["zlp.diagnostic"]
+    pack = {"sn": "BEAAXXXXX000001", "packType": 70, "socLevel": 10, "maxTemp": 2850}
+    pack.update({c: 0 for c in diagnostic.CHAMPS_PASSEPORT})
+    pack.update({"batSysSocPct": 11, "batInitRtePct": 94, "batRemRtePct": 48,
+                 "batRteFadePct": 100, "batCalendarLifeYears": 15, "batCapEndThrdPct": 70,
+                 "soc20InitPowerW": 4019, "soc80InitPowerW": 4019})
+    return pack
+
+
+def test_passeport_retourne_mais_non_alimente():
+    diagnostic = sys.modules["zlp.diagnostic"]
+    coherence = diagnostic.coherence_packs
+    assert len(diagnostic.CHAMPS_PASSEPORT) == len(set(diagnostic.CHAMPS_PASSEPORT)) == 43
+    assert set(diagnostic.CHAMPS_REMPLIS) <= set(diagnostic.CHAMPS_PASSEPORT)
+    reel = _passeport_non_alimente()
+    attendu = ("passeport retourné mais non alimenté : 43 champs présents, "
+               "toutes les constantes d'usine à 0")
+    assert diagnostic.passeport_non_alimente(reel)
+    assert coherence(1, [reel]) == attendu
+    # Relevé partiel (fixture historique) : même signature, moins de champs
+    assert diagnostic.passeport_non_alimente(PASSEPORT_VIDE)
+    assert "16 champs présents" in coherence(1, [PASSEPORT_VIDE])
+    # Constantes absentes plutôt qu'à 0 : même défaut
+    sans = {k: v for k, v in reel.items() if k not in ("batRateCapAh", "batCycleLifeNbr")}
+    assert diagnostic.passeport_non_alimente(sans)
+    # Passeport alimenté : rien
+    assert not diagnostic.passeport_non_alimente(PASSEPORT_REMPLI)
+    assert coherence(1, [PASSEPORT_REMPLI]) is None
+    # Une seule constante renseignée : ce n'est plus ce défaut
+    partiel = {**reel, "batRateCapAh": 314}
+    assert not diagnostic.passeport_non_alimente(partiel)
+    assert coherence(1, [partiel]) is None
+    # Pack sans aucun champ de passeport : non pris en charge, pas ce défaut
+    nu = {"sn": "BEAAXXXXX000001", "socLevel": 10}
+    assert not diagnostic.passeport_non_alimente(nu)
+    assert coherence(1, [nu]) == \
+        "Device.GetPack ne contient aucun champ de passeport : non pris en charge"
+    # Cas rares conservés : packs annoncés mais non retournés
+    assert coherence(1, []) == \
+        "1 pack(s) annoncé(s) par le rapport, aucun retourné par Device.GetPack"
+    assert coherence(1, None) is not None
+    assert coherence(0, []) is None and coherence(None, []) is None
+    # Plusieurs anomalies à la fois, et plusieurs packs
+    double = coherence(2, [reel])
+    assert double.startswith("2 pack(s) annoncé(s) par le rapport, 1 retourné(s)")
+    assert double.endswith(attendu) and " ; " in double
+    deux = {**reel, "sn": "BEAAXXXXX000002"}
+    assert coherence(2, [PASSEPORT_REMPLI, deux]) == "pack 2 : " + attendu
+    # packNum absent du rapport : le défaut du passeport reste signalé
+    assert coherence(None, [reel]) == attendu
+
+
+def test_duree_du_passeport_non_alimente():
+    suivre = coordinator.suivre_passeports_vides
+    reel = _passeport_non_alimente()
+    vides = {}
+    suivre(vides, {"packData": [reel]}, LU_A)
+    suivre(vides, {"packData": [reel]}, LU_A + 300)
+    assert vides == {"BEAAXXXXX000001": LU_A}          # premier relevé de la série
+    d = _avec_pack(reel)
+    d.passeports_vides = vides
+    assert capteurs.vide_depuis_min(d, 0, LU_A + 47 * 60 + 30) == 47
+    attributs = capteurs.attributs_passeport(d, 0)
+    assert attributs["coherence"].startswith("passeport retourné mais non alimenté : 43")
+    assert isinstance(attributs["vide_depuis_min"], int)
+    # Passeport revenu : la durée s'efface
+    suivre(vides, {"packData": [PASSEPORT_REMPLI]}, LU_A + 900)
+    assert vides == {}
+    # Ni packData vide, ni pack sans champ de passeport, ni passeport partiel
+    for reponse in ({"packData": []}, {},
+                    {"packData": [{"sn": "BEAAXXXXX000001", "socLevel": 10}]},
+                    {"packData": [{**reel, "batRateCapAh": 314}]}):
+        suivre(vides, reponse, LU_A + 1000)
+        assert vides == {}, reponse
+    # Packs annoncés par le rapport, Device.GetPack vide : signalé, sans durée
+    console = {**CONSOLE_REELLE, "Device.GetPack": {"packData": [], "code": 200}}
+    d = _avec_console(console)
+    attributs = capteurs.attributs_passeport(d, 0)
+    assert "aucun retourné" in attributs["coherence"]
+    assert attributs["vide_depuis_min"] is None
+
+
+def test_compteur_lu_par_le_hems():
+    assert _valeur("compteur_hems", _avec_console()) == "INDISPONIBLE"     # brand 0
+    topo = {**CONSOLE_REELLE["HEMS.GetLcnTopology"], "brand": 13, "meterIp": "10.0.0.9",
+            "pollMs": 1000, "aPower": 120, "bPower": -15, "cPower": 40, "totalPower": 145}
+    d = _avec_console({**CONSOLE_REELLE, "HEMS.GetLcnTopology": topo})
+    assert _valeur("compteur_hems", d) == "Shelly (CT1)"
+    attributs = capteurs.attributs_compteur_hems(d)
+    assert attributs["marque_firmware"] == "METER_ZENDURE_SHELLY_CT1"
+    assert attributs["periode_ms"] == 1000 and attributs["total"] == 145
+    d = _avec_console({**CONSOLE_REELLE, "HEMS.GetLcnTopology": {**topo, "brand": 7}})
+    assert _valeur("compteur_hems", d) == "UNKNOWN (7)"
 
 
 if __name__ == "__main__":

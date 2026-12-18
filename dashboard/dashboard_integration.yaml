@@ -1499,6 +1499,10 @@ views:
                 name: Connexion
               - entity: sensor.zendure_solarflow4000mix_memoire_libre
                 name: Mémoire libre
+              - entity: sensor.zendure_solarflow4000mix_dma_libre
+                name: Mémoire DMA libre
+              - entity: binary_sensor.zendure_solarflow4000mix_memoire_critique
+                name: Mémoire critique
               - entity: binary_sensor.zendure_solarflow4000mix_mise_a_jour_batterie
                 name: Mise à jour en cours
               - entity: sensor.zendure_solarflow4000mix_firmware
@@ -1507,6 +1511,16 @@ views:
                 name: Dernier démarrage
               - entity: sensor.zendure_solarflow4000mix_batterie_uptime
                 name: En marche depuis
+              - entity: sensor.zendure_solarflow4000mix_redemarrages_jour
+                name: Redémarrages aujourd'hui
+              - entity: sensor.zendure_solarflow4000mix_phase_demarrage
+                name: Phase du dernier redémarrage
+              - entity: binary_sensor.zendure_solarflow4000mix_plan_energie_actif
+                name: Plan d'énergie actif
+              - entity: sensor.zendure_solarflow4000mix_registre_en_attente
+                name: Registre en attente d'envoi
+              - entity: sensor.zendure_solarflow4000mix_compteur_hems
+                name: Compteur lu par le HEMS
               - entity: sensor.zendure_solarflow4000mix_sens_autorises
                 name: Sens autorisés
               - entity: sensor.zendure_solarflow4000mix_pack_1_passeport

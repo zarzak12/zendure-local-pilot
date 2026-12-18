@@ -271,6 +271,111 @@ def test_puissance_dc_signee():
     assert memoire.puissance_dc_pack({"totalVol": 2624, "batcur": 65534}) == -5.2
 
 
+
+class ReleveConsole(Releve):
+    """Relevé portant une lecture de Sys.GetStatus."""
+
+    def __init__(self, uptime, lu_a):
+        super().__init__({"electricLevel": 50})
+        self.console = {"Sys.GetStatus": {"uptimeS": uptime}} if uptime is not None else {}
+        self.console_lue_a = {"Sys.GetStatus": lu_a} if uptime is not None else {}
+
+
+def test_redemarrages_detectes_a_la_seconde():
+    m = memoire.Memoire()
+    t0 = T0.timestamp()
+    # Premier démarrage connu : référence, pas un redémarrage constaté
+    m.mettre_a_jour(ReleveConsole(600, t0), T0)
+    assert m.redemarrages == [] and m.dernier_demarrage == t0 - 600
+    # Uptime qui croît, relu chaque minute (léger flottement) : rien
+    for k in range(1, 5):
+        m.mettre_a_jour(ReleveConsole(600 + 60 * k + 0.4, t0 + 60 * k),
+                        T0 + timedelta(seconds=60 * k))
+    assert m.redemarrages == [] and m.redemarrages_jour == 0
+    # La même lecture (cache) revue au sondage suivant : rien
+    m.mettre_a_jour(ReleveConsole(840, t0 + 240), T0 + timedelta(seconds=245))
+    assert m.redemarrages_total == 0
+    # Uptime qui chute : un redémarrage, daté à la seconde (pas arrondi)
+    m.mettre_a_jour(ReleveConsole(37, t0 + 300), T0 + timedelta(seconds=300))
+    assert m.redemarrages == [t0 + 263] and m.redemarrages_jour == 1
+    # Deux chutes consécutives
+    m.mettre_a_jour(ReleveConsole(12, t0 + 360), T0 + timedelta(seconds=360))
+    m.mettre_a_jour(ReleveConsole(20, t0 + 420), T0 + timedelta(seconds=420))
+    assert m.redemarrages == [t0 + 263, t0 + 348, t0 + 400]
+    assert m.redemarrages_total == 3
+    # Longue coupure : l'uptime a dépassé sa valeur d'avant, mais c'est un
+    # nouveau démarrage (l'instant de démarrage a avancé)
+    m.mettre_a_jour(ReleveConsole(3000, t0 + 4000), T0 + timedelta(seconds=4000))
+    assert m.redemarrages[-1] == t0 + 1000 and m.redemarrages_total == 4
+    # Uptime absent ou invalide : ignoré
+    m.mettre_a_jour(ReleveConsole(None, None), T0 + timedelta(seconds=4060))
+    m.mettre_a_jour(ReleveConsole(True, t0 + 4120), T0 + timedelta(seconds=4120))
+    assert m.redemarrages_total == 4
+    # Un relevé sans console (doublure ancienne) ne casse rien
+    m.mettre_a_jour(Releve({"electricLevel": 50}), T0 + timedelta(seconds=4180))
+    # Écart médian : 85 s, 52 s, 600 s -> 85 s
+    assert m.ecart_median_redemarrages() == 1.4
+    # Compteur du jour remis à zéro à minuit, le total et la liste restent
+    lendemain = T0 + timedelta(days=1)
+    m.mettre_a_jour(ReleveConsole(3000 + 86400, t0 + 4000 + 86400), lendemain)
+    assert m.redemarrages_jour == 0 and m.redemarrages_total == 4
+    # Sauvegarde et reprise
+    m2 = memoire.Memoire.depuis_dict(m.en_dict())
+    assert m2.redemarrages == m.redemarrages and m2.dernier_demarrage == m.dernier_demarrage
+    assert m2.redemarrages_total == 4
+
+
+def test_redemarrages_tronques_aux_deux_cents_derniers():
+    m = memoire.Memoire()
+    t0 = T0.timestamp()
+    m.mettre_a_jour(ReleveConsole(10, t0), T0)
+    for k in range(1, 251):
+        lu = t0 + 120 * k
+        m.mettre_a_jour(ReleveConsole(10, lu), T0 + timedelta(seconds=120 * k))
+    assert m.redemarrages_total == 250
+    assert len(m.redemarrages) == memoire.REDEMARRAGES_MAX == 200
+    assert m.redemarrages[0] == t0 + 120 * 51 - 10
+
+
+def test_instant_de_demarrage_fige_a_la_premiere_detection():
+    """lecture − uptime oscille (uptimeS tronqué, latence variable) : seul
+    le premier instant calculé est gardé, jamais réécrit ensuite."""
+    m = memoire.Memoire()
+    t0 = T0.timestamp()
+    m.mettre_a_jour(ReleveConsole(5000, t0), T0)
+    vrai = t0 + 6000.6
+    recalcules = []
+    for k, latence in enumerate((0.04, 1.8, 0.5, 1.95, 0.1, 1.3, 0.7, 1.6)):
+        reponse = vrai + 20.45 + 60 * k
+        uptime = int(reponse - vrai)
+        lu = reponse + latence
+        m.mettre_a_jour(ReleveConsole(uptime, lu), T0 + timedelta(seconds=lu - t0))
+        recalcules.append(m.demarrage_lu)
+        assert m.redemarrages == [recalcules[0]] and m.dernier_demarrage == recalcules[0]
+    assert max(recalcules) - min(recalcules) > 1.5          # le bruit est bien là
+    assert m.redemarrages_total == 1
+    # Persisté tel quel
+    m2 = memoire.Memoire.depuis_dict(m.en_dict())
+    assert m2.dernier_demarrage == recalcules[0] and m2.demarrage_lu == recalcules[-1]
+
+
+def test_derive_de_l_horloge_sans_faux_redemarrage():
+    """Horloge de la batterie lente de 50 ppm, 12 jours sans redémarrage :
+    lecture − uptime glisse de 50 s au total. Comparer chaque lecture à la
+    précédente (et pas à l'instant figé) n'invente aucun redémarrage."""
+    m = memoire.Memoire()
+    t0 = T0.timestamp()
+    for h in range(0, 12 * 24 + 1):
+        lu = t0 + 3600 * h
+        uptime = int((3600 * h + 100) * (1 - 50e-6))
+        m.mettre_a_jour(ReleveConsole(uptime, lu), T0 + timedelta(hours=h))
+    assert m.demarrage_lu - m.dernier_demarrage > TOLERANCE
+    assert m.redemarrages_total == 0 and abs(m.dernier_demarrage - (t0 - 100)) <= 1
+
+
+TOLERANCE = memoire.TOLERANCE_DEMARRAGE_S
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     echecs = 0

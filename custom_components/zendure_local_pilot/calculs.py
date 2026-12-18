@@ -171,3 +171,102 @@ def capacite_totale(packs: list[dict[str, Any]]) -> float:
     return round(
         sum(capacite_pack(p.get("sn"), p.get("packType")) for p in packs), 2
     )
+
+
+# ---- Mémoire du module réseau (Sys.GetMemory) ----
+#
+# Seuils repris tels quels du code de la console officielle de la batterie :
+#   tlsLow = arenaActive && tlsContig < 18 * 1024
+#   fbBad  = arenaFallback > 0
+#   dmaLow = dmaFree > 0 && dmaFree < 16 * 1024
+# Ce sont ceux de Zendure, pas un choix de l'intégration.
+
+SEUIL_TLS_ZENDURE = 18 * 1024
+SEUIL_DMA_ZENDURE = 16 * 1024
+
+
+def _nombre(valeur: Any) -> float | None:
+    if isinstance(valeur, bool) or not isinstance(valeur, (int, float)):
+        return None
+    return float(valeur)
+
+
+def alarmes_memoire(mem: dict[str, Any] | None) -> dict[str, bool] | None:
+    """Les trois alarmes mémoire de la console Zendure, une par une.
+
+    Le TLS n'alloue que dans son arène : si son plus grand bloc tombe sous ce
+    qu'exige une poignée de main (~18 Ko), ou si le compteur de repli a bougé,
+    la connexion sécurisée est en difficulté. dmaFree porte les tampons de la
+    pile réseau ; à 0, la console considère la valeur comme absente.
+    None si la réponse ne contient aucun des champs utiles.
+    """
+    if not mem:
+        return None
+    contigu = _nombre(mem.get("tlsContig"))
+    repli = _nombre(mem.get("arenaFallback"))
+    dma = _nombre(mem.get("dmaFree"))
+    if contigu is None and repli is None and dma is None:
+        return None
+    return {
+        "tls_bas": bool(mem.get("arenaActive")) and contigu is not None
+        and contigu < SEUIL_TLS_ZENDURE,
+        "echec_tls": repli is not None and repli > 0,
+        "dma_bas": dma is not None and 0 < dma < SEUIL_DMA_ZENDURE,
+    }
+
+
+def memoire_critique(mem: dict[str, Any] | None) -> bool | None:
+    """Alarme mémoire, avec les seuils de la console Zendure elle-même."""
+    alarmes = alarmes_memoire(mem)
+    return None if alarmes is None else any(alarmes.values())
+
+
+# ---- Redémarrages : phase dans le cycle de 3 minutes ----
+#
+# Constaté les 17 et 18/12/2026 (V2.2.0, module réseau 3.0.34) : les
+# redémarrages spontanés tombent sur une grille de 180 s, qui dérive
+# d'environ 2 s/h et survit aux redémarrages du module réseau. 180 s est la
+# période de remontée du registre d'énergie (CONFIG_ENERGY_REPORT_MINUTES=3).
+
+CYCLE_GRILLE_S = 180
+
+
+def phase_cycle(instant: Any, cycle: int = CYCLE_GRILLE_S) -> int | None:
+    """Position d'un instant dans un cycle de `cycle` secondes, de 0 à cycle-1.
+
+    Calculée sur l'horodatage Unix : une journée (86 400 s) et le décalage
+    horaire français (3 600 ou 7 200 s) sont des multiples de 180, la phase
+    est donc la même qu'en comptant depuis minuit, heure locale.
+    """
+    if hasattr(instant, "timestamp"):
+        instant = instant.timestamp()
+    t = _nombre(instant)
+    if t is None or cycle <= 0:
+        return None
+    return int(t // 1) % cycle
+
+
+# ---- Compteur lu par le HEMS (HEMS.GetLcnTopology) ----
+
+# Énumération du firmware, telle que la console officielle l'affiche.
+MARQUES_COMPTEUR = {
+    1: "PLUGS_ZENDURE",
+    9: "METER_ZENDURE_3CT",
+    12: "METER_ZENDURE_SHELLY_CT2",
+    13: "METER_ZENDURE_SHELLY_CT1",
+    20: "METER_ZENDURE_EVERHOME",
+    25: "METER_ZENDURE_READER",
+    32: "METER_ZENDURE_HOMEWIZARD_P1",
+}
+
+
+def nom_marque_compteur(brand: Any) -> str | None:
+    """Nom firmware d'une marque de compteur ; « UNKNOWN (n) » comme la
+    console pour une valeur inconnue ; None si aucun compteur (0 ou absent)."""
+    try:
+        n = int(brand)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0:
+        return None
+    return MARQUES_COMPTEUR.get(n, f"UNKNOWN ({n})")

@@ -39,6 +39,15 @@ FENETRE_RENDEMENT_S = 7 * 86400
 DELTA_SOC_SANTE = 25
 PLAUSIBLE_MIN, PLAUSIBLE_MAX = 0.4, 1.3
 
+# Redémarrages du module réseau, d'après l'uptime de Sys.GetStatus (lu toutes
+# les 60 s). Lecture − uptime oscille d'une à deux secondes d'une lecture à
+# l'autre (uptimeS tronqué à la seconde, latence variable) : au-delà de cet
+# écart, c'est un nouveau démarrage. L'instant retenu est celui de la
+# première détection, figé ensuite : la dérive de la grille de 3 min est de
+# l'ordre de 2 s par heure, un instant recalculé la noierait dans son bruit.
+TOLERANCE_DEMARRAGE_S = 30
+REDEMARRAGES_MAX = 200
+
 
 def _f(source: dict[str, Any], cle: str) -> float:
     try:
@@ -85,6 +94,19 @@ class Memoire:
         self.derniere_calibration: str | None = None
         self.packs = [_pack_neuf() for _ in range(NB_PACKS_MAX)]
         self.amorcee = False            # reprise des valeurs YAML déjà faite
+        # Redémarrages du module réseau : instants (horodatage Unix, au
+        # dixième, pas arrondis à la minute : la phase dans le cycle de 3 min
+        # en dépend), chacun figé à sa première détection.
+        self.redemarrages: list[float] = []
+        self.redemarrages_jour = 0
+        self.redemarrages_total = 0
+        # Démarrage en cours, figé à sa première observation (référence ou
+        # redémarrage détecté)...
+        self.dernier_demarrage: float | None = None
+        # ... et démarrage recalculé à la dernière lecture, qui sert seulement
+        # à comparer deux lectures consécutives : la dérive de l'horloge de la
+        # batterie ne s'accumule pas sur une longue durée de fonctionnement.
+        self.demarrage_lu: float | None = None
         # Relevé précédent : volontairement NON sauvegardé, pour ne jamais
         # intégrer à travers un redémarrage de Home Assistant.
         self._prec: dict[str, Any] | None = None
@@ -92,6 +114,7 @@ class Memoire:
         self._soc_prec: float | None = None
         self._etat_prec: str | None = None
         self._ac_mode_prec: int | None = None
+        self._uptime_lu_a: float | None = None
 
     # -- persistance ---------------------------------------------------------
 
@@ -99,7 +122,9 @@ class Memoire:
                "commutations_charge", "commutations_decharge", "bascules_relais",
                "zero_soutirage_s",
                "rendement_charge", "rendement_decharge", "seaux_charge", "seaux_decharge",
-               "derniere_calibration", "packs", "amorcee")
+               "derniere_calibration", "packs", "amorcee",
+               "redemarrages", "redemarrages_jour", "redemarrages_total", "dernier_demarrage",
+               "demarrage_lu")
 
     def en_dict(self) -> dict[str, Any]:
         return {cle: getattr(self, cle) for cle in self._CHAMPS}
@@ -155,8 +180,10 @@ class Memoire:
             self.commutations_charge = self.commutations_decharge = 0
             self.bascules_relais = 0
             self.zero_soutirage_s = 0.0
+            self.redemarrages_jour = 0
 
         self._zero_soutirage(donnees.reseau, t)
+        self._redemarrages(donnees)
 
         if not donnees.batterie_joignable:
             self._prec = None
@@ -191,6 +218,56 @@ class Memoire:
         self._commutations(-puissance_batterie_nette(p))
         self._bascules_relais(p.get("acMode"))
         self._sante(packs)
+
+    def _redemarrages(self, donnees) -> None:
+        """Repère un redémarrage du module réseau à chaque nouvelle lecture
+        de Sys.GetStatus.
+
+        On compare l'instant de démarrage (lecture − uptime) au précédent,
+        plutôt que de guetter une baisse de l'uptime : après une longue
+        coupure (HA arrêté, batterie muette), l'uptime peut avoir dépassé sa
+        valeur d'avant tout en venant d'un nouveau démarrage. Le tout premier
+        démarrage connu sert de référence : ce n'est pas un redémarrage
+        constaté. Une réponse gardée en cache (batterie muette) n'est pas
+        relue : son horodatage ne change pas.
+
+        L'instant conservé est celui de la première détection ; il n'est
+        jamais réécrit par les lectures suivantes du même démarrage. La
+        comparaison, elle, se fait avec la lecture précédente.
+        """
+        console = getattr(donnees, "console", None) or {}
+        lues = getattr(donnees, "console_lue_a", None) or {}
+        statut = console.get("Sys.GetStatus") or {}
+        uptime = statut.get("uptimeS")
+        lu_a = lues.get("Sys.GetStatus")
+        if isinstance(uptime, bool) or _nombre(uptime) is None or _nombre(lu_a) is None:
+            return
+        if lu_a == self._uptime_lu_a:
+            return
+        self._uptime_lu_a = lu_a
+        demarrage = round(float(lu_a) - float(uptime), 1)
+        precedent = self.demarrage_lu
+        self.demarrage_lu = demarrage
+        if precedent is None:
+            self.dernier_demarrage = demarrage
+            return
+        if demarrage - precedent <= TOLERANCE_DEMARRAGE_S:
+            return
+        self.dernier_demarrage = demarrage
+        self.redemarrages.append(demarrage)
+        del self.redemarrages[:-REDEMARRAGES_MAX]
+        self.redemarrages_jour += 1
+        self.redemarrages_total += 1
+
+    def ecart_median_redemarrages(self) -> float | None:
+        """Écart médian entre redémarrages consécutifs connus, en minutes."""
+        instants = sorted(self.redemarrages)
+        ecarts = sorted(b - a for a, b in zip(instants, instants[1:]))
+        if not ecarts:
+            return None
+        milieu = len(ecarts) // 2
+        mediane = ecarts[milieu] if len(ecarts) % 2 else (ecarts[milieu - 1] + ecarts[milieu]) / 2
+        return round(mediane / 60, 1)
 
     def _zero_soutirage(self, reseau: float | None, t: float) -> None:
         # Le temps est attribué à l'état du relevé PRÉCÉDENT, comme history_stats.

@@ -258,6 +258,10 @@ TEXTES = [
                 name: Connexion
               - entity: sensor.{P}_memoire_libre
                 name: Mémoire libre
+              - entity: sensor.{P}_dma_libre
+                name: Mémoire DMA libre
+              - entity: binary_sensor.{P}_memoire_critique
+                name: Mémoire critique
               - entity: binary_sensor.{P}_mise_a_jour_batterie
                 name: Mise à jour en cours
               - entity: sensor.{P}_firmware
@@ -266,6 +270,16 @@ TEXTES = [
                 name: Dernier démarrage
               - entity: sensor.{P}_batterie_uptime
                 name: En marche depuis
+              - entity: sensor.{P}_redemarrages_jour
+                name: Redémarrages aujourd'hui
+              - entity: sensor.{P}_phase_demarrage
+                name: Phase du dernier redémarrage
+              - entity: binary_sensor.{P}_plan_energie_actif
+                name: Plan d'énergie actif
+              - entity: sensor.{P}_registre_en_attente
+                name: Registre en attente d'envoi
+              - entity: sensor.{P}_compteur_hems
+                name: Compteur lu par le HEMS
               - entity: sensor.{P}_sens_autorises
                 name: Sens autorisés
               - entity: sensor.{P}_pack_1_passeport

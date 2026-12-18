@@ -238,7 +238,10 @@ minute :
 |---|---|
 | Compteurs tenus par la batterie | `compteur_charge_reseau`, `compteur_sortie_maison`, `compteur_pv`, `compteur_sortie_secours` (kWh, pour le tableau Énergie) |
 | Qui pilote ? | `hems` (état, planning et compteur en attributs), `hems_actif`, `mode_local`, `esclave_powerhub` |
-| Diagnostic | `firmware` (versions des modules), `batterie_demarrage`, `batterie_uptime`, `shelly_uptime`, `sens_autorises`, `connexion_reseau` (Ethernet ou Wi-Fi), `memoire_libre`, `cloud_zendure`, `mqtt_ha`, `mise_a_jour_batterie` |
+| Diagnostic | `firmware` (versions des modules), `batterie_demarrage`, `batterie_uptime`, `shelly_uptime`, `sens_autorises`, `connexion_reseau` (Ethernet ou Wi-Fi), `cloud_zendure`, `mqtt_ha`, `mise_a_jour_batterie`, `compteur_hems` (compteur lu par le HEMS : marque, IP, puissances par phase en attributs) |
+| Mémoire du module réseau | `memoire_libre` (détail TLS, DMA et arène en attributs), `dma_libre`, `binary_sensor.…_memoire_critique` |
+| Redémarrages | `redemarrages_jour` (total, dernier, écart médian en attributs), `phase_demarrage` |
+| Registre d'énergie | `binary_sensor.…_plan_energie_actif`, `registre_en_attente` |
 | Passeport batterie, par pack | `pack_1_passeport` (état et toutes les valeurs en attributs), `pack_1_cycles`, `pack_1_energie_echangee`, `pack_1_degradation`, `pack_1_capacite_nominale_bms` (Ah), `pack_1_capacite_restante_bms` (kWh) |
 | Limites du produit | `produit_charge_max`, `produit_decharge_max`, `produit_sortie_min` (entrées PV, prises de secours, RS485, Ethernet en attributs) |
 | Configuration | `select.…_mode_connexion` (cloud ou local), `switch.…_rapport_securite` (mode local seulement), `button.…_redemarrer_batterie` |
@@ -256,6 +259,42 @@ batterie et ne le renvoie qu'au bout d'un moment (« En attente du BMS ») :
 l'intégration garde entre-temps le dernier relevé complet (attribut `a_jour`
 à false). Les champs de rendement du passeport, contradictoires sur le BMS
 1.0.51, ne sont pas repris.
+
+Deux contrôles restent visibles même sans passeport complet. `coherence`
+signale un passeport **retourné mais non alimenté** : les packs et les
+43 champs du passeport sont là, mais les constantes d'usine (capacité,
+énergie et tension nominales, durée de vie en cycles), qui ne peuvent pas
+valoir 0 sur une batterie en service, sont toutes à 0. Il signale aussi,
+plus rarement, des packs annoncés par le rapport que `Device.GetPack` ne
+retourne pas, ou des packs sans aucun champ de passeport (non pris en
+charge). `vide_depuis_min` dit depuis combien de minutes le passeport est
+non alimenté.
+
+**Mémoire critique.** Les seuils sont ceux de la console Zendure elle-même,
+repris tels quels : plus grand bloc de l'arène TLS sous 18 Ko (arène
+active), au moins un repli hors de l'arène (`arenaFallback` > 0), mémoire
+DMA libre sous 16 Ko (0 est traité comme une valeur absente). Le capteur
+passe à « Problème » dès qu'une des trois est levée ; l'attribut dit laquelle.
+
+**Redémarrages.** Chaque lecture de l'uptime donne l'instant de démarrage
+(lecture − uptime). Un instant qui avance de plus de 30 s est un
+redémarrage : tous sont comptés, pas seulement ceux qui rendent la batterie
+indisponible dans Home Assistant. Les 200 derniers sont gardés.
+L'instant retenu est celui de la première détection, puis il est figé :
+lecture − uptime oscille d'une à deux secondes d'un sondage à l'autre
+(uptime tronqué à la seconde, latence du réseau), ce qui noierait une
+dérive de quelques secondes par heure.
+`phase_demarrage` place le dernier redémarrage détecté dans un cycle de
+180 s. Il reste indisponible tant qu'aucun n'a été vu : le démarrage en
+cours à l'installation sert de référence et n'est pas compté. Sur un
+historique, des redémarrages spontanés qui tombent sur une même phase
+désignent une minuterie interne ; un redémarrage provoqué (bouton,
+application) tombe n'importe où. L'attribut `ecart_a_la_mediane_s` compare
+la phase aux 20 redémarrages précédents.
+
+**Registre d'énergie.** `plan_energie_actif` reprend `planRunning`
+(raison et horloge en attributs) ; `registre_en_attente` compte les lots
+pas encore envoyés au cloud. Un arriéré qui grossit signale un envoi bloqué.
 
 **Sens autorisés** (`faultLevel`) : charge et décharge, charge seule,
 décharge seule ou bloquée. Ce n'est pas un défaut : une batterie saine

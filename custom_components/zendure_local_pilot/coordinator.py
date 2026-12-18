@@ -29,7 +29,7 @@ from .const import (
     PREFIXE,
     SCRIPT_EMBARQUE,
 )
-from .diagnostic import lire_zenconfig, passeport_rempli
+from .diagnostic import lire_zenconfig, passeport_non_alimente, passeport_rempli
 from .memoire import NB_PACKS_MAX, Memoire
 from .shelly import ClientShelly, ErreurShelly
 from .zendure import ClientZendure, ErreurZendure, MethodeInconnue, masquer_secrets
@@ -72,6 +72,27 @@ def retenir_passeports(passeports: dict[str, dict[str, Any]],
             passeports[str(pack["sn"])] = {"pack": dict(pack), "lu_a": maintenant}
 
 
+def suivre_passeports_vides(vides: dict[str, float],
+                            reponse: dict[str, Any], maintenant: float) -> None:
+    """Retient depuis quand le passeport de chaque pack est non alimenté.
+
+    « Non alimenté » : champs du passeport présents, constantes d'usine à 0
+    (diagnostic.passeport_non_alimente). Un packData vide ou un pack sans
+    aucun champ de passeport ne déclenche rien : ce n'est pas ce défaut.
+    Premier relevé d'une série, effacé dès que le passeport revient.
+    Non sauvegardé : après une relance de Home Assistant, la durée repart
+    du premier relevé suivant.
+    """
+    for pack in reponse.get("packData") or []:
+        if not isinstance(pack, dict) or not pack.get("sn"):
+            continue
+        sn = str(pack["sn"])
+        if passeport_non_alimente(pack):
+            vides.setdefault(sn, maintenant)
+        else:
+            vides.pop(sn, None)
+
+
 # Script du Shelly arrêté depuis ce délai : batterie remise à 0 W.
 DELAI_REPLI_S = 30
 
@@ -95,6 +116,8 @@ class Donnees:
     # {"pack": champs de Device.GetPack, "lu_a": horodatage}. Conservé d'un
     # démarrage de la batterie à l'autre, le BMS le vidant un moment.
     passeports: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Pack (numéro de série) -> horodatage du premier relevé au passeport vide.
+    passeports_vides: dict[str, float] = field(default_factory=dict)
 
     def rpc(self, methode: str) -> dict[str, Any]:
         """Dernière réponse connue d'une méthode de la console, ou {}."""
@@ -198,6 +221,7 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         self._console_absente: set[str] = set()
         self._console_echeances: dict[str, float] = {}
         self._passeports: dict[str, dict[str, Any]] = {}
+        self._passeports_vides: dict[str, float] = {}
 
     # -- script de régulation embarqué ---------------------------------------
 
@@ -417,6 +441,7 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
         donnees.console = dict(self._console)
         donnees.console_lue_a = dict(self._console_lue_a)
         donnees.passeports = dict(self._passeports)
+        donnees.passeports_vides = dict(self._passeports_vides)
 
         await self._repli_si_script_arrete(donnees, dt_util.now().timestamp())
 
@@ -506,6 +531,7 @@ class CoordinateurZendure(DataUpdateCoordinator[Donnees]):
             self._console_echeances[methode] = maintenant + intervalle
             if methode == "Device.GetPack":
                 retenir_passeports(self._passeports, reponse, maintenant)
+                suivre_passeports_vides(self._passeports_vides, reponse, maintenant)
 
     async def console_appeler(self, methode: str,
                               params: dict[str, Any] | None = None) -> dict[str, Any]:
